@@ -1,0 +1,14 @@
+# Virtualenv and Python caches
+.venv/
+__pycache__/
+*.py[cod]
+
+# Runtime secrets and logs
+ezviz_token.json
+proxy.log
+*.log
+
+# Local tooling
+.DS_Store
+.idea/
+.vscode/
