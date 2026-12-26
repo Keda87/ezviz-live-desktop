@@ -1,22 +1,18 @@
-use super::url_properties;
+use super::{loadfile_args, url_options};
 
-const RAW_H264: [(&str, &str); 2] = [("untimed", "yes"), ("demuxer-lavf-format", "h264")];
-const RAW_HEVC: [(&str, &str); 2] = [("untimed", "yes"), ("demuxer-lavf-format", "hevc")];
-const DEFAULTS: [(&str, &str); 2] = [("untimed", "no"), ("demuxer-lavf-format", "")];
+const RAW_H264: Option<&str> = Some("untimed=yes,demuxer-lavf-format=h264");
+const RAW_HEVC: Option<&str> = Some("untimed=yes,demuxer-lavf-format=hevc");
 
 #[test]
 fn raw_annex_b_urls_get_untimed_and_their_format() {
-    assert_eq!(url_properties("http://127.0.0.1:5/tok.h264"), RAW_H264);
-    assert_eq!(url_properties("http://127.0.0.1:5/tok.hevc"), RAW_HEVC);
-    assert_eq!(
-        url_properties("http://127.0.0.1:5/TOK.H264?x=1.ts"),
-        RAW_H264
-    );
-    assert_eq!(url_properties("/tmp/clip.hevc#frag"), RAW_HEVC);
+    assert_eq!(url_options("http://127.0.0.1:5/tok.h264"), RAW_H264);
+    assert_eq!(url_options("http://127.0.0.1:5/tok.hevc"), RAW_HEVC);
+    assert_eq!(url_options("http://127.0.0.1:5/TOK.H264?x=1.ts"), RAW_H264);
+    assert_eq!(url_options("/tmp/clip.hevc#frag"), RAW_HEVC);
 }
 
 #[test]
-fn every_other_url_resets_to_the_defaults() {
+fn every_other_url_plays_with_the_defaults() {
     for url in [
         "http://127.0.0.1:5/tok.ps",
         "http://127.0.0.1:5/tok.ts",
@@ -25,6 +21,18 @@ fn every_other_url_resets_to_the_defaults() {
         "mock://AA1111111_1",
         "",
     ] {
-        assert_eq!(url_properties(url), DEFAULTS, "{url}");
+        assert_eq!(url_options(url), None, "{url}");
     }
+}
+
+#[test]
+fn loadfile_options_follow_the_index_only_since_client_api_2_3() {
+    assert_eq!(
+        loadfile_args(2, "u", "a=b"),
+        ["loadfile", "u", "replace", "a=b"]
+    );
+    assert_eq!(
+        loadfile_args(3, "u", "a=b"),
+        ["loadfile", "u", "replace", "-1", "a=b"]
+    );
 }

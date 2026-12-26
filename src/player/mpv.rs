@@ -195,13 +195,13 @@ impl Mpv {
         check(&self.lib, &format!("set property {name}={value}"), code)
     }
 
-    /// Sets the demuxer properties `url` needs (see [`url_properties`]), then
-    /// [`load`](Self::load)s it.
+    /// [`load`](Self::load)s `url` with the demuxer options it needs (see
+    /// [`url_options`]). They apply to this file only.
     pub fn load_url(&self, url: &str) -> Result<(), MpvError> {
-        for (name, value) in url_properties(url) {
-            self.set_property(name, value)?;
+        match url_options(url) {
+            Some(options) => self.command(&loadfile_args(self.lib.minor(), url, options)),
+            None => self.load(url),
         }
-        self.load(url)
     }
 
     /// Starts playing `url` (a URL or a local path), replacing the current file.
@@ -338,19 +338,29 @@ fn buffering_event(event: &MpvEvent) -> Option<PlayerEvent> {
     Some(PlayerEvent::Buffering(flag != 0))
 }
 
-/// Properties to set before loading `url`. A raw Annex B stream (`.h264`,
-/// `.hevc`: no container, no timestamps) needs its format named and untimed
-/// playback; every other URL gets the defaults back, because the properties
-/// persist from the previous load.
-pub fn url_properties(url: &str) -> [(&'static str, &'static str); 2] {
+/// Per-file options for `url`. A raw Annex B stream (`.h264`, `.hevc`: no
+/// container, no timestamps) needs its format named and untimed playback;
+/// every other URL plays with the defaults. These are not set as properties
+/// because `demuxer-lavf-format` cannot be reset: mpv up to at least 0.38
+/// takes an empty value for a format name and then fails every load.
+fn url_options(url: &str) -> Option<&'static str> {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let extension = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    let format = match extension.as_deref() {
-        Some("h264") => "h264",
-        Some("hevc") => "hevc",
-        _ => return [("untimed", "no"), ("demuxer-lavf-format", "")],
-    };
-    [("untimed", "yes"), ("demuxer-lavf-format", format)]
+    match extension.as_deref() {
+        Some("h264") => Some("untimed=yes,demuxer-lavf-format=h264"),
+        Some("hevc") => Some("untimed=yes,demuxer-lavf-format=hevc"),
+        _ => None,
+    }
+}
+
+/// `loadfile` with per-file options. mpv 0.38 (client API 2.3) inserted a
+/// playlist index before the options.
+fn loadfile_args<'a>(api_minor: u32, url: &'a str, options: &'a str) -> Vec<&'a str> {
+    if api_minor >= 3 {
+        vec!["loadfile", url, "replace", "-1", options]
+    } else {
+        vec!["loadfile", url, "replace", options]
+    }
 }
 
 fn c_string(value: &str) -> Result<CString, MpvError> {

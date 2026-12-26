@@ -150,9 +150,8 @@ fn interior_nul_in_a_url_is_rejected_before_reaching_libmpv() {
 }
 
 #[test]
-fn raw_h264_loads_with_untimed_properties_and_defaults_reset_after() {
-    let Some(lib) = library("raw_h264_loads_with_untimed_properties_and_defaults_reset_after")
-    else {
+fn raw_h264_options_do_not_leak_into_the_next_load() {
+    let Some(lib) = library("raw_h264_options_do_not_leak_into_the_next_load") else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -183,7 +182,7 @@ fn raw_h264_loads_with_untimed_properties_and_defaults_reset_after() {
         "{events:?}"
     );
 
-    // A PS/TS load afterwards resets the properties and plays normally.
+    // A PS/TS load afterwards has the defaults back and plays normally.
     mpv.load_url(SHORT_CLIP).unwrap();
     let events = collect_until(&mpv, is_end_file);
     assert!(events.contains(&PlayerEvent::FileLoaded), "{events:?}");
