@@ -2,9 +2,11 @@
 //! helpers that need their own colors.
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
 use egui::{
-    Button, Color32, CornerRadius, Frame, Margin, Response, RichText, Stroke, Style, TextStyle, Ui,
-    Vec2,
+    Button, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Frame, Margin, Response,
+    RichText, Stroke, Style, TextStyle, Ui, Vec2,
 };
 
 /// Corner radius of floating panels and dialogs.
@@ -53,8 +55,29 @@ fn radius(value: u8) -> CornerRadius {
     CornerRadius::same(value)
 }
 
-/// Applies the dark theme to `ctx`.
+/// Android's system font, bundled so every OS renders the same
+/// (SIL OFL 1.1, see `assets/fonts/OFL.txt`).
+const ROBOTO: &[u8] = include_bytes!("../../assets/fonts/Roboto-Regular.ttf");
+
+/// egui's default fonts with Roboto in front; they stay as fallback for the
+/// symbols Roboto lacks.
+fn fonts() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    let name = "Roboto".to_owned();
+    fonts
+        .font_data
+        .insert(name.clone(), Arc::new(FontData::from_static(ROBOTO)));
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, name);
+    fonts
+}
+
+/// Applies the dark theme and the font to `ctx`.
 pub fn apply(ctx: &egui::Context) {
+    ctx.set_fonts(fonts());
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, configure);
 }
