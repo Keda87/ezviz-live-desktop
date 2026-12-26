@@ -10,7 +10,11 @@ use ezviz_live::backend::mock::{MockBackend, MockScript};
 use ezviz_live::cli::{self, CliError};
 use ezviz_live::logging;
 use ezviz_live::paths::Paths;
+use ezviz_live::player::video::VideoPlayer;
 use ezviz_live::ui::theme;
+
+/// Test pattern played in place of the mock backend's `mock://` streams.
+const MOCK_SOURCE: &str = "av://lavfi:smptebars=size=640x360:rate=30";
 
 fn main() -> eframe::Result {
     let cli = match cli::parse(std::env::args().skip(1)) {
@@ -68,6 +72,13 @@ fn main() -> eframe::Result {
             let wake: Wake = Arc::new(move || ctx.request_repaint());
             let backend = MockBackend::new(MockScript::demo(), wake)?;
             let mut app = App::new(Box::new(backend), has_token, Instant::now());
+            match ezviz_live::player::loader::load()
+                .map_err(|error| error.to_string())
+                .and_then(|lib| VideoPlayer::new(lib, cc).map_err(|error| error.to_string()))
+            {
+                Ok(player) => app.set_player(player, Some(MOCK_SOURCE.to_owned())),
+                Err(error) => tracing::warn!(%error, "video disabled"),
+            }
             if let Some(path) = screenshot {
                 app.screenshot_to(path);
             }

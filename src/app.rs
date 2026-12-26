@@ -9,9 +9,12 @@ use std::time::Instant;
 use egui::{CentralPanel, Margin, Panel, ViewportCommand};
 
 use crate::backend::Backend;
+use crate::player::mpv::PlayerEvent as MpvEvent;
+use crate::player::video::VideoPlayer;
 use crate::screenshot;
 use crate::state::{
-    AppState, Effect, Event, Input, Intent, PlayerEvent, Response, Session, reduce,
+    AppState, Effect, Event, Generation, Input, Intent, PlayerEvent, Response, Session, Stream,
+    reduce,
 };
 use crate::ui::login::{self, LoginForm};
 use crate::ui::ptz::PtzPad;
@@ -26,8 +29,14 @@ const SCREENSHOT_MAX_FRAMES: u32 = 600;
 struct ScreenshotJob {
     path: PathBuf,
     frames: u32,
+    /// Frames seen while the stream was playing (only used with a player).
+    playing_frames: u32,
+    started: bool,
     requested: bool,
 }
+
+/// Frames of live video required before a screenshot when a player is attached.
+const SCREENSHOT_PLAYING_FRAMES: u32 = 45;
 
 pub struct App {
     state: AppState,
@@ -37,6 +46,12 @@ pub struct App {
     form: LoginForm,
     focused: bool,
     screenshot: Option<ScreenshotJob>,
+    /// `None`: no libmpv (D0 stub answers `PlayerLoad` itself).
+    player: Option<VideoPlayer>,
+    /// Plays instead of `mock://` URLs, so the mock backend shows real video.
+    mock_source: Option<String>,
+    player_generation: Option<Generation>,
+    video_rect: Option<egui::Rect>,
 }
 
 impl App {
@@ -49,9 +64,19 @@ impl App {
             form: LoginForm::default(),
             focused: true,
             screenshot: None,
+            player: None,
+            mock_source: None,
+            player_generation: None,
+            video_rect: None,
         };
         app.dispatch(Input::Intent(Intent::Boot { has_token }), now);
         app
+    }
+
+    /// Attaches the real player. `mock_source` replaces `mock://` URLs.
+    pub fn set_player(&mut self, player: VideoPlayer, mock_source: Option<String>) {
+        self.player = Some(player);
+        self.mock_source = mock_source;
     }
 
     /// Takes a screenshot once the channel list is visible, saves it to
@@ -60,6 +85,8 @@ impl App {
         self.screenshot = Some(ScreenshotJob {
             path,
             frames: 0,
+            playing_frames: 0,
+            started: false,
             requested: false,
         });
     }
@@ -84,13 +111,35 @@ impl App {
                             backend.send(request);
                         }
                     }
-                    // D0 has no player: pretend the file loaded. D2 replaces
-                    // this arm with `Player::load` and real player events.
-                    Effect::PlayerLoad { generation, .. } => queue.push_back(Input::Player {
-                        generation,
-                        event: PlayerEvent::FileLoaded,
-                    }),
-                    Effect::PlayerStop => {}
+                    Effect::PlayerLoad { generation, url } => {
+                        let Some(player) = &self.player else {
+                            // No libmpv: pretend the file loaded.
+                            queue.push_back(Input::Player {
+                                generation,
+                                event: PlayerEvent::FileLoaded,
+                            });
+                            continue;
+                        };
+                        self.player_generation = Some(generation);
+                        let url = match (&self.mock_source, url.starts_with("mock://")) {
+                            (Some(source), true) => source.clone(),
+                            _ => url,
+                        };
+                        if let Err(error) = player.load(&url) {
+                            tracing::warn!(%error, "player load failed");
+                            queue.push_back(Input::Player {
+                                generation,
+                                event: PlayerEvent::EndFile {
+                                    error: Some(error.to_string()),
+                                },
+                            });
+                        }
+                    }
+                    Effect::PlayerStop => {
+                        if let Some(player) = &self.player {
+                            player.stop();
+                        }
+                    }
                 }
             }
         }
@@ -109,9 +158,45 @@ impl App {
             log_failure(&response);
             self.dispatch(Input::Backend(response), now);
         }
+        self.poll_player(now);
         self.dispatch(Input::Tick, now);
         if let Some(deadline) = self.state.next_deadline() {
             ctx.request_repaint_after(deadline.saturating_duration_since(now));
+        }
+    }
+
+    /// Moves libmpv events into the reducer, tagged with the load generation.
+    fn poll_player(&mut self, now: Instant) {
+        let Some(generation) = self.player_generation else {
+            return;
+        };
+        let mut events = Vec::new();
+        while let Some(event) = self.player.as_ref().and_then(VideoPlayer::poll) {
+            events.push(match event {
+                MpvEvent::FileLoaded => PlayerEvent::FileLoaded,
+                MpvEvent::Buffering(on) => PlayerEvent::Buffering(on),
+                MpvEvent::EndFile { error } => PlayerEvent::EndFile { error },
+                MpvEvent::Shutdown => continue,
+            });
+        }
+        for event in events {
+            self.dispatch(Input::Player { generation, event }, now);
+        }
+    }
+
+    /// Paints the video into the card rectangle that `draw` recorded.
+    fn paint_video(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let (Some(rect), Some(player)) = (self.video_rect, self.player.as_mut()) else {
+            return;
+        };
+        if matches!(self.state.stream, Stream::Idle) {
+            return;
+        }
+        let ppp = ui.ctx().pixels_per_point();
+        let width = (rect.width() * ppp).round() as u32;
+        let height = (rect.height() * ppp).round() as u32;
+        if let Some(id) = player.texture(frame, width, height) {
+            egui::Image::new(egui::load::SizedTexture::new(id, rect.size())).paint_at(ui, rect);
         }
     }
 
@@ -147,7 +232,7 @@ impl App {
                 bottom: theme::WINDOW_MARGIN,
             }))
             .show(ui, |ui| {
-                video::show(ui);
+                self.video_rect = Some(video::show(ui));
             });
 
         let ctx = ui.ctx().clone();
@@ -161,17 +246,38 @@ impl App {
         for intent in intents {
             self.dispatch(Input::Intent(intent), now);
         }
-        self.drive_screenshot(&ctx);
+        self.drive_screenshot(&ctx, now);
     }
 
-    fn drive_screenshot(&mut self, ctx: &egui::Context) {
+    fn drive_screenshot(&mut self, ctx: &egui::Context, now: Instant) {
+        let has_player = self.player.is_some();
+        let loaded = !self.state.channels.is_empty() && self.state.session == Session::Ready;
+        let playing = matches!(self.state.stream, Stream::Playing | Stream::Buffering);
         let Some(job) = self.screenshot.as_mut() else {
             return;
         };
         job.frames += 1;
-        let loaded = !self.state.channels.is_empty() && self.state.session == Session::Ready;
-        let ready =
-            (loaded && job.frames >= SCREENSHOT_MIN_FRAMES) || job.frames >= SCREENSHOT_MAX_FRAMES;
+        if playing {
+            job.playing_frames += 1;
+        }
+        // With a player attached the screenshot shows live video: start the
+        // selected camera once and wait for frames.
+        let start = has_player && loaded && !job.started;
+        job.started |= start;
+        let settled = if has_player {
+            job.playing_frames >= SCREENSHOT_PLAYING_FRAMES
+        } else {
+            loaded && job.frames >= SCREENSHOT_MIN_FRAMES
+        };
+        let ready = settled || job.frames >= SCREENSHOT_MAX_FRAMES;
+        if start {
+            self.dispatch(Input::Intent(Intent::ToggleStream), now);
+            ctx.request_repaint();
+            return;
+        }
+        let Some(job) = self.screenshot.as_mut() else {
+            return;
+        };
         if ready && !job.requested {
             job.requested = true;
             let path = job.path.clone();
@@ -212,12 +318,16 @@ impl eframe::App for App {
         App::logic(self, ctx, Instant::now());
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.draw(ui, Instant::now());
+        self.paint_video(ui, frame);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.shutdown(Instant::now());
+        if let (Some(mut player), Some(gl)) = (self.player.take(), gl) {
+            player.free(gl);
+        }
     }
 }
 

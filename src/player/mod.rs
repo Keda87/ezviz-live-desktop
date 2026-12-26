@@ -10,3 +10,4 @@ pub mod gl;
 pub mod loader;
 pub mod mpv;
 pub mod sys;
+pub mod video;
