@@ -134,8 +134,9 @@ Session:
 - `LoggingIn` plus `MfaRequired(prompt)` becomes `MfaPending`.
 - `MfaPending` plus SubmitMfa becomes `LoggingIn`; plus Cancel becomes
   `LoggedOut`.
-- `LoggingIn` plus `LoginOk(token)` becomes `Ready` (token saved, channel load
-  started); plus `LoginFailed(msg)` becomes `LoggedOut` with an error shown.
+- `LoggingIn` plus `LoginOk` becomes `Ready` (the live backend has already
+  persisted the token; channel load started); plus `LoginFailed(msg)` becomes
+  `LoggedOut` with an error shown.
 - `Ready` plus Relogin stops the stream first, then becomes `LoggedOut` with
   the dialog open.
 
@@ -163,13 +164,15 @@ session exists at a time.
 Command: Login{email,password} | SubmitMfa{code} | CancelLogin | LoadChannels
        | Ptz{serial,channel,commands,action,speed} | StartStream{serial,channel,decrypt}
        | StopStream
-Event:   LoginOk(Token) | MfaRequired(prompt) | LoginFailed(msg)
+Event:   LoginOk | MfaRequired(prompt) | LoginFailed(msg)
        | Channels(Vec<Channel>) | ChannelsFailed(msg) | PtzFailed(msg)
        | StreamReady{url} | StreamFailed(msg) | StreamEnded
 ```
 
-Every request carries a generation id. A result whose id is not the current one
-is discarded. This replaces the Python code's `sender()` identity checks.
+The token never leaves the backend: `LiveBackend` keeps the `Token` and
+persists it, so no secret is held in UI state (R7). Every request carries a
+generation id. A result whose id is not the current one is discarded. This
+replaces the Python code's `sender()` identity checks.
 
 ## Video pipeline
 
@@ -303,10 +306,12 @@ on the application. Availability of an LGPL Windows build is verified in D3. A
   STOP is never dropped.
 - R4. Starting a stream first drops the previous `StreamHandle` (joined), so
   sessions never overlap.
-- R5. mpv teardown order: stop playback, free the render context in
+- R5. mpv teardown order: stop playback; free the render context in
   `App::on_exit` (it receives `Option<&glow::Context>`; S0 confirms the GL
-  context is current there), `mpv_terminate_destroy`, join the event thread,
-  unload the library last.
+  context is current there; `render.h` requires the render context to be freed
+  before the core is destroyed and calls anything else undefined behavior);
+  signal the event thread (flag plus `mpv_wakeup`) and join it so nothing uses
+  the handle any more; `mpv_terminate_destroy`; unload the library last.
 - R6. Stale results are discarded by generation id.
 - R7. Secrets: the password is cleared after submit; tokens and passwords are
   never logged; `Debug` implementations of secret-bearing types are redacted.
