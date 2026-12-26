@@ -12,8 +12,14 @@ use super::mpv::{Mpv, MpvError, PlayerEvent};
 
 /// Options the app always passes on top of [`super::mpv::DEFAULT_OPTIONS`].
 /// `scale=bilinear` avoids black frames on software GL (llvmpipe), see the S0
-/// findings.
-const APP_OPTIONS: [(&str, &str); 2] = [("hwdec", "auto-safe"), ("scale", "bilinear")];
+/// findings. The demuxer limits cap memory: by default mpv keeps about 200 MiB
+/// of already played video for seeking back, which a live view never does.
+const APP_OPTIONS: [(&str, &str); 4] = [
+    ("hwdec", "auto-safe"),
+    ("scale", "bilinear"),
+    ("demuxer-max-bytes", "16MiB"),
+    ("demuxer-max-back-bytes", "0"),
+];
 
 pub struct VideoPlayer {
     // Field order is drop order: the renderer must go before the core.
