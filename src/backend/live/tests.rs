@@ -549,6 +549,13 @@ struct Streams {
 
 impl Streams {
     fn new() -> Self {
+        Self::with(LiveConfig::default(), None)
+    }
+
+    /// `hold`: every start blocks (holding the stream worker's client slot,
+    /// like a slow `start_stream`) until a value arrives or 10 s pass.
+    fn with(config: LiveConfig, hold: Option<std::sync::mpsc::Receiver<()>>) -> Self {
+        let hold = Mutex::new(hold);
         let alive = Arc::new(AtomicUsize::new(0));
         let started: Arc<Mutex<Vec<Arc<Mutex<StreamStatus>>>>> = Arc::default();
         let fail_with: Arc<Mutex<Option<StartError>>> = Arc::default();
@@ -560,8 +567,11 @@ impl Streams {
                 fail_with.clone(),
                 decrypts.clone(),
             );
-            move |_serial, _channel, decrypt| {
+            move |_slot, _serial, _channel, decrypt| {
                 lock(&decrypts).push(decrypt);
+                if let Some(hold) = lock(&hold).as_ref() {
+                    let _ = hold.recv_timeout(Duration::from_secs(10));
+                }
                 assert_eq!(alive.load(Ordering::Acquire), 0, "sessions overlap");
                 if let Some(error) = lock(&fail_with).take() {
                     return Err(error);
@@ -579,7 +589,7 @@ impl Streams {
         let backend = LiveBackend::build(
             dir.path().join("token.json"),
             Arc::new(|| {}),
-            LiveConfig::default(),
+            config,
             Some(starter),
         )
         .unwrap();
@@ -788,4 +798,221 @@ fn drop_joins_both_workers_even_with_requests_queued() {
     let start = Instant::now();
     drop(rig);
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+// ------------------------------------------------------------------ PTZ
+
+fn wait_for_paths(fake: &Fake, what: &str, count: usize) {
+    eventually(what, || {
+        fake.paths()
+            .iter()
+            .filter(|p| p.ends_with("/ptzControl"))
+            .count()
+            >= count
+    });
+}
+
+#[test]
+fn ptz_is_served_while_a_stream_start_blocks() {
+    let fake = Fake::start(cloud);
+    let (release, hold) = std::sync::mpsc::channel();
+    let mut s = Streams::with(fake.config(), Some(hold));
+    s.rig.send(1, login(PASSWORD));
+    s.rig.collect(1);
+
+    s.start(2); // the starter now sits inside its blocking call
+    let started = Instant::now();
+    s.rig.send(
+        3,
+        ptz(&[PtzCommand::Up, PtzCommand::Left], PtzAction::Start),
+    );
+    s.rig
+        .send(3, ptz(&[PtzCommand::Up, PtzCommand::Left], PtzAction::Stop));
+    wait_for_paths(&fake, "PTZ START and STOP", 4);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "PTZ waited {:?} behind the stream start",
+        started.elapsed()
+    );
+    assert_eq!(
+        ptz_commands(&fake),
+        ["UP:START", "LEFT:START", "UP:STOP", "LEFT:STOP"]
+    );
+    release.send(()).unwrap();
+    assert_eq!(s.rig.collect(1), vec![ready(2)]);
+}
+
+#[test]
+fn a_stop_is_sent_even_though_its_start_failed() {
+    let fake = Fake::start(|request| match request.path.as_str() {
+        p if p.ends_with("/ptzControl") && request.body.contains("action=START") => {
+            json!({"meta": {"code": 500}})
+        }
+        _ => cloud(request),
+    });
+    let mut rig = Rig::new(fake.config());
+    rig.send(1, login(PASSWORD));
+    rig.collect(1);
+    rig.send(2, ptz(&[PtzCommand::Right], PtzAction::Start));
+    let got = rig.collect(1);
+    assert!(matches!(&got[0].event, Event::PtzFailed(_)));
+    rig.send(2, ptz(&[PtzCommand::Right], PtzAction::Stop));
+    wait_for_paths(&fake, "the STOP", 2);
+    assert_eq!(ptz_commands(&fake), ["RIGHT:START", "RIGHT:STOP"]);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(ptz_commands(&fake).len(), 2, "STOP sent exactly once");
+}
+
+#[test]
+fn a_stop_survives_a_flood_of_starts_behind_a_slow_request() {
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    let first = Arc::new(AtomicBool::new(true));
+    let fake = Fake::start(move |request| {
+        if request.path.ends_with("/ptzControl") && first.swap(false, Ordering::AcqRel) {
+            let _ = lock(&hold).recv_timeout(Duration::from_secs(10));
+        }
+        cloud(request)
+    });
+    let mut rig = Rig::new(fake.config());
+    rig.send(1, login(PASSWORD));
+    rig.collect(1);
+    rig.send(2, ptz(&[PtzCommand::Up], PtzAction::Start));
+    wait_for_paths(&fake, "the first request to arrive", 1);
+    // 300 alternating STARTs overflow the 64-slot queue; only STARTs are
+    // evicted, so the final STOP is kept.
+    for n in 0..300 {
+        let direction: &'static [PtzCommand] = if n % 2 == 0 {
+            &[PtzCommand::Down]
+        } else {
+            &[PtzCommand::Left]
+        };
+        rig.send(2, ptz(direction, PtzAction::Start));
+    }
+    rig.send(2, ptz(&[PtzCommand::Down], PtzAction::Stop));
+    release.send(()).unwrap();
+    eventually("the STOP to reach the cloud", || {
+        ptz_commands(&fake).last().map(String::as_str) == Some("DOWN:STOP")
+    });
+}
+
+#[test]
+fn ptz_errors_never_carry_server_text_or_secrets() {
+    let fake = Fake::start(|request| {
+        if request.path.ends_with("/ptzControl") {
+            json!({"meta": {"code": 500, "message": "bad session s1 for hunter2-secret"}})
+        } else {
+            cloud(request)
+        }
+    });
+    let mut rig = Rig::new(fake.config());
+    rig.send(1, login(PASSWORD));
+    rig.collect(1);
+    rig.send(2, ptz(&[PtzCommand::Up], PtzAction::Start));
+    let got = rig.collect(1);
+    let Event::PtzFailed(message) = &got[0].event else {
+        panic!("{got:?}");
+    };
+    for secret in [PASSWORD, "s1", "rf-s1"] {
+        assert!(!message.contains(secret), "{message}");
+    }
+}
+
+// ------------------------------------------------- shared token ownership
+
+fn expired_then_rotating_cloud(new_session: &'static str) -> Fake {
+    let rejected = Arc::new(AtomicBool::new(false));
+    Fake::start(move |request| match request.path.as_str() {
+        "/v3/userdevices/v1/resources/pagelist" if !rejected.swap(true, Ordering::AcqRel) => {
+            json!({"__status": 401})
+        }
+        "/v3/apigateway/login" => json!({
+            "meta": {"code": 200},
+            "sessionInfo": {
+                "sessionId": new_session,
+                "refreshSessionId": format!("rf-{new_session}"),
+            },
+        }),
+        _ => cloud(request),
+    })
+}
+
+fn slot_pair(
+    fake: &Fake,
+    dir: &tempfile::TempDir,
+) -> (Arc<Mutex<Session>>, ClientSlot, ClientSlot) {
+    let mut token = fake.config().template();
+    token.session_id = Some("old".into());
+    token.rf_session_id = Some("rf-old".into());
+    let session = Arc::new(Mutex::new(Session {
+        token: Some(token),
+        rev: 0,
+    }));
+    let path = dir.path().join("token.json");
+    let slot = || ClientSlot::new(fake.config(), path.clone(), session.clone());
+    (session.clone(), slot(), slot())
+}
+
+fn session_id(session: &Mutex<Session>) -> Option<String> {
+    lock(session)
+        .token
+        .as_ref()
+        .and_then(|t| t.session_id.clone())
+}
+
+#[test]
+fn a_rotation_by_one_slot_reaches_the_other_slot_and_the_file() {
+    let fake = expired_then_rotating_cloud("rotated");
+    let dir = tempfile::tempdir().unwrap();
+    let (session, mut a, mut b) = slot_pair(&fake, &dir);
+    b.client().unwrap(); // b holds the old token
+
+    a.client().unwrap().get_page_list().unwrap(); // 401 -> refresh
+    a.persist_rotation();
+    assert_eq!(session_id(&session).as_deref(), Some("rotated"));
+    assert!(
+        std::fs::read_to_string(dir.path().join("token.json"))
+            .unwrap()
+            .contains("rotated")
+    );
+
+    // b rebuilds from the session instead of refreshing with the old id.
+    let token = b.client().unwrap().export_token();
+    assert_eq!(token.session_id.as_deref(), Some("rotated"));
+    assert_eq!(
+        fake.paths()
+            .iter()
+            .filter(|p| *p == "/v3/apigateway/login")
+            .count(),
+        1,
+        "only one refresh"
+    );
+}
+
+#[test]
+fn a_stale_slot_never_overwrites_a_newer_token() {
+    let fake = expired_then_rotating_cloud("from-b");
+    let dir = tempfile::tempdir().unwrap();
+    let (session, mut a, mut b) = slot_pair(&fake, &dir);
+    a.client().unwrap();
+    b.client().unwrap();
+    // The session moves on (another rotation or a new login) after both built
+    // their clients.
+    {
+        let mut session = lock(&session);
+        let mut token = session.token.clone().unwrap();
+        token.session_id = Some("newest".into());
+        session.token = Some(token);
+        session.rev += 1;
+    }
+    // b still holds its old client (not rebuilt), refreshes and tries to publish.
+    b.client.as_mut().unwrap().get_page_list().unwrap();
+    b.persist_rotation();
+    assert_eq!(
+        session_id(&session).as_deref(),
+        Some("newest"),
+        "not clobbered"
+    );
+    assert!(b.client.is_none(), "stale client dropped");
+    assert!(!dir.path().join("token.json").exists());
 }

@@ -78,11 +78,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The session shared by both workers. `epoch` changes on every new login so
-/// the request worker rebuilds its client.
+/// The one owner of the token, shared by every worker. `rev` counts changes
+/// (new login, refresh rotation); a client built at an older `rev` is stale.
 struct Session {
     token: Option<Token>,
-    epoch: u64,
+    rev: u64,
 }
 
 struct LoginWorker {
@@ -183,7 +183,7 @@ impl LoginWorker {
                 {
                     let mut session = lock(&self.session);
                     session.token = Some(token);
-                    session.epoch += 1;
+                    session.rev += 1;
                 }
                 self.emitter.emit(generation, Event::LoginOk);
             }
@@ -191,26 +191,46 @@ impl LoginWorker {
     }
 }
 
-/// The cloud client both workers share. One client, so a refresh that rotates
-/// the session is never raced by a second client holding the old one.
+/// One worker's cloud client, built from the shared [`Session`] token.
+///
+/// Each worker has its own slot so a slow call in one (a stream start) never
+/// delays another (PTZ). Refreshing rotates the session, so the token has a
+/// single owner: a slot that rotated it publishes the new token (and saves
+/// the file) only if nobody else rotated meanwhile, and a slot whose `rev` is
+/// behind rebuilds its client from the session token before the next call.
+/// Limitation: two slots refreshing at the very same moment both use the old
+/// refresh id; the loser fails with an expired session and the user logs in
+/// again.
 struct ClientSlot {
     config: LiveConfig,
     token_path: PathBuf,
     session: Arc<Mutex<Session>>,
     client: Option<EzvizClient>,
-    epoch: u64,
-    /// The token as last saved, to detect refresh rotations.
+    /// `Session::rev` this client was built from or last published at.
+    rev: u64,
+    /// The token as last seen, to detect refresh rotations.
     saved: Option<Token>,
 }
 
 impl ClientSlot {
-    /// Rebuilds the client when a new login replaced the session.
+    fn new(config: LiveConfig, token_path: PathBuf, session: Arc<Mutex<Session>>) -> Self {
+        Self {
+            config,
+            token_path,
+            session,
+            client: None,
+            rev: 0,
+            saved: None,
+        }
+    }
+
+    /// Rebuilds the client when a login or another slot changed the session.
     fn client(&mut self) -> Result<&mut EzvizClient, String> {
-        let (token, epoch) = {
+        let (token, rev) = {
             let session = lock(&self.session);
-            (session.token.clone(), session.epoch)
+            (session.token.clone(), session.rev)
         };
-        if self.client.is_none() || self.epoch != epoch {
+        if self.client.is_none() || self.rev != rev {
             let token = token.ok_or_else(|| NOT_LOGGED_IN.to_owned())?;
             self.client = Some(
                 self.config
@@ -218,48 +238,51 @@ impl ClientSlot {
                     .map_err(|error| error.to_string())?,
             );
             self.saved = Some(token);
-            self.epoch = epoch;
+            self.rev = rev;
         }
         self.client.as_mut().ok_or_else(|| NOT_LOGGED_IN.to_owned())
     }
 
-    /// ezvizapi rotates the session on refresh or re-login; keep the file
-    /// and the shared copy current.
+    /// Publishes a rotation made by this slot's client. When another slot
+    /// published first, this one drops its client instead of overwriting the
+    /// newer token.
     fn persist_rotation(&mut self) {
         let Some(client) = &self.client else { return };
         let token = client.export_token();
         if self.saved.as_ref() == Some(&token) {
             return;
         }
+        let mut session = lock(&self.session);
+        if session.rev != self.rev {
+            self.client = None;
+            return;
+        }
         if let Err(error) = save_token(&self.token_path, &token) {
             tracing::warn!(%error, "could not save the refreshed token");
         }
-        {
-            let mut session = lock(&self.session);
-            if session.epoch == self.epoch {
-                session.token = Some(token.clone());
-            }
-        }
+        session.token = Some(token.clone());
+        session.rev += 1;
+        self.rev = session.rev;
         self.saved = Some(token);
     }
 }
 
 struct RequestWorker {
-    slot: Arc<Mutex<ClientSlot>>,
+    slot: ClientSlot,
     queue: Arc<RequestQueue>,
     emitter: Emitter,
 }
 
 impl RequestWorker {
-    fn run(self) {
+    fn run(mut self) {
         while let Some(request) = self.queue.pop() {
             self.handle(request);
-            lock(&self.slot).persist_rotation();
+            self.slot.persist_rotation();
         }
     }
 
     fn handle(
-        &self,
+        &mut self,
         Request {
             generation,
             command,
@@ -270,7 +293,8 @@ impl RequestWorker {
         }
         match command {
             Command::LoadChannels => {
-                let result = lock(&self.slot)
+                let result = self
+                    .slot
                     .client()
                     .and_then(|client| client.get_page_list().map_err(|error| error.to_string()));
                 let event = match result {
@@ -296,15 +320,14 @@ impl RequestWorker {
 
     /// Sends the commands in order and stops at the first error.
     fn ptz(
-        &self,
+        &mut self,
         serial: &str,
         channel: u8,
         commands: &[PtzCommand],
         action: &str,
         speed: u8,
     ) -> Result<(), String> {
-        let mut slot = lock(&self.slot);
-        let client = slot.client()?;
+        let client = self.slot.client()?;
         for command in commands {
             if self.emitter.cancel.is_cancelled() {
                 break;
@@ -334,7 +357,9 @@ impl StreamHandle for StreamServer {
 }
 
 /// Starts a stream for `(serial, channel)`; blocking (HTTP).
-type Starter = Box<dyn FnMut(&str, u8, bool) -> Result<Arc<dyn StreamHandle>, StartError> + Send>;
+type Starter = Box<
+    dyn FnMut(&mut ClientSlot, &str, u8, bool) -> Result<Arc<dyn StreamHandle>, StartError> + Send,
+>;
 
 enum StartError {
     /// Ready-made, secret-free text.
@@ -424,6 +449,7 @@ fn poll_stream(generation: Generation, server: &dyn StreamHandle, emitter: &Emit
 }
 
 struct StreamWorker {
+    slot: ClientSlot,
     start: Starter,
     queue: Arc<RequestQueue>,
     emitter: Emitter,
@@ -454,7 +480,9 @@ impl StreamWorker {
             } => {
                 // R4: the previous session is joined before the next starts.
                 self.session = None;
-                match (self.start)(&serial, channel, decrypt) {
+                let started = (self.start)(&mut self.slot, &serial, channel, decrypt);
+                self.slot.persist_rotation();
+                match started {
                     // A newer Start/Stop is already queued: this one is stale.
                     Ok(_) if !self.queue.is_empty() || self.emitter.cancel.is_cancelled() => {}
                     Ok(server) => {
@@ -481,10 +509,9 @@ impl StreamWorker {
     }
 }
 
-/// The production starter: `start_stream` on the shared client.
-fn real_starter(slot: Arc<Mutex<ClientSlot>>) -> Starter {
-    Box::new(move |serial, channel, decrypt| {
-        let mut slot = lock(&slot);
+/// The production starter: `start_stream` on the stream worker's client.
+fn real_starter() -> Starter {
+    Box::new(|slot, serial, channel, decrypt| {
         let result = slot
             .client()
             .map_err(StartError::Message)
@@ -493,7 +520,6 @@ fn real_starter(slot: Arc<Mutex<ClientSlot>>) -> Starter {
                     .start_stream(serial, channel, StreamOptions { decrypt })
                     .map_err(StartError::Api)
             });
-        slot.persist_rotation();
         result.map(|server| Arc::new(server) as Arc<dyn StreamHandle>)
     })
 }
@@ -533,7 +559,7 @@ impl LiveBackend {
                 None
             }
         };
-        let session = Arc::new(Mutex::new(Session { token, epoch: 0 }));
+        let session = Arc::new(Mutex::new(Session { token, rev: 0 }));
         let login_queue = Arc::new(RequestQueue::new(LOGIN_QUEUE));
         let request_queue = Arc::new(RequestQueue::new(REQUEST_QUEUE));
         let stream_queue = Arc::new(RequestQueue::new(STREAM_QUEUE));
@@ -555,22 +581,14 @@ impl LiveBackend {
             cancelled: cancelled.clone(),
             pending: None,
         };
-        let slot = Arc::new(Mutex::new(ClientSlot {
-            config,
-            token_path,
-            session,
-            client: None,
-            epoch: 0,
-            saved: None,
-        }));
         let request = RequestWorker {
-            slot: slot.clone(),
+            slot: ClientSlot::new(config.clone(), token_path.clone(), session.clone()),
             queue: request_queue.clone(),
             emitter: emitter.clone(),
         };
-        let start = starter.unwrap_or_else(|| real_starter(slot));
         let stream = StreamWorker {
-            start,
+            slot: ClientSlot::new(config, token_path, session),
+            start: starter.unwrap_or_else(real_starter),
             queue: stream_queue.clone(),
             emitter: emitter.clone(),
             session: None,
