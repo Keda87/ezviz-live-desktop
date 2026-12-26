@@ -23,7 +23,7 @@ use ezvizapi::{
 use super::workers::{CancelToken, Emitter, RequestQueue};
 use super::{Backend, Wake};
 use crate::channels::parse_channels;
-use crate::state::{Command, Event, Generation, PtzCommand, Request, Response};
+use crate::state::{Command, Event, Generation, PtzAction, PtzCommand, Request, Response};
 
 const LOGIN_QUEUE: usize = 8;
 const REQUEST_QUEUE: usize = 64;
@@ -37,6 +37,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const STREAM_QUEUE: usize = 16;
 /// How often a running stream is checked for its end.
 const STREAM_POLL: Duration = Duration::from_millis(100);
+/// Pause before a failed PTZ STOP is sent again.
+const PTZ_STOP_RETRY: Duration = Duration::from_millis(200);
 const MFA_REJECTED: &str = "Kode MFA ditolak";
 
 /// Where the backend connects. The default is the real EZVIZ cloud; tests
@@ -290,7 +292,15 @@ impl RequestWorker {
             command,
         }: Request,
     ) {
-        if self.emitter.cancel.is_cancelled() {
+        // A STOP is sent even during shutdown, or the camera keeps moving.
+        let is_stop = matches!(
+            command,
+            Command::Ptz {
+                action: PtzAction::Stop,
+                ..
+            }
+        );
+        if self.emitter.cancel.is_cancelled() && !is_stop {
             return;
         }
         match command {
@@ -312,7 +322,7 @@ impl RequestWorker {
                 action,
                 speed,
             } => {
-                if let Err(message) = self.ptz(&serial, channel, commands, action.as_str(), speed) {
+                if let Err(message) = self.ptz(&serial, channel, commands, action, speed) {
                     self.emitter.emit(generation, Event::PtzFailed(message));
                 }
             }
@@ -320,25 +330,54 @@ impl RequestWorker {
         }
     }
 
-    /// Sends the commands in order and stops at the first error.
+    /// Sends the commands in order. A START gives up at the first error. A
+    /// STOP must end the motion, so every command is sent even when one fails
+    /// or the backend is shutting down, and the failed ones are tried once
+    /// more.
     fn ptz(
         &mut self,
         serial: &str,
         channel: u8,
         commands: &[PtzCommand],
-        action: &str,
+        action: PtzAction,
         speed: u8,
     ) -> Result<(), String> {
         let client = self.slot.client()?;
-        for command in commands {
-            if self.emitter.cancel.is_cancelled() {
-                break;
-            }
+        let mut send = |command: PtzCommand| {
+            let (command, action) = (command.as_str(), action.as_str());
             client
-                .ptz_control(command.as_str(), serial, action, speed, channel)
-                .map_err(|error| error.to_string())?;
+                .ptz_control(command, serial, action, speed, channel)
+                .map(drop)
+                .map_err(|error| format!("{command} {action}: {error}"))
+        };
+        if action == PtzAction::Start {
+            for &command in commands {
+                if self.emitter.cancel.is_cancelled() {
+                    break;
+                }
+                send(command)?;
+            }
+            return Ok(());
         }
-        Ok(())
+
+        let mut failed = Vec::new();
+        for &command in commands {
+            if let Err(message) = send(command) {
+                tracing::warn!(%message, "PTZ STOP failed, retrying");
+                failed.push(command);
+            }
+        }
+        if failed.is_empty() {
+            return Ok(());
+        }
+        self.emitter.cancel.sleep(PTZ_STOP_RETRY);
+        let mut result = Ok(());
+        for command in failed {
+            // Sent before `and`, so one failure does not skip the other STOP.
+            let sent = send(command);
+            result = result.and(sent);
+        }
+        result
     }
 }
 

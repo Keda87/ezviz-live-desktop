@@ -459,7 +459,7 @@ fn a_diagonal_sends_its_commands_in_order() {
 }
 
 #[test]
-fn ptz_stops_at_the_first_error() {
+fn a_ptz_start_gives_up_at_the_first_error() {
     let fake = Fake::start(|request| {
         if request.path.ends_with("/ptzControl") {
             json!({"meta": {"code": 500}})
@@ -476,11 +476,58 @@ fn ptz_stops_at_the_first_error() {
     );
     let got = rig.collect(1);
     assert!(
-        matches!(&got[0].event, Event::PtzFailed(m) if !m.is_empty()),
+        matches!(&got[0].event, Event::PtzFailed(m) if m.starts_with("UP START: ")),
         "{got:?}"
     );
     assert_eq!(got[0].generation, Generation(2));
     assert_eq!(ptz_commands(&fake), ["UP:START"], "LEFT never sent");
+}
+
+#[test]
+fn a_rejected_stop_does_not_skip_the_other_direction_and_is_retried() {
+    let rejected = AtomicBool::new(false);
+    let fake = Fake::start(move |request| {
+        if request.body.contains("command=UP") && !rejected.swap(true, Ordering::AcqRel) {
+            json!({"meta": {"code": 1310735}})
+        } else {
+            cloud(request)
+        }
+    });
+    let mut rig = Rig::new(fake.config());
+    rig.send(1, login(PASSWORD));
+    rig.collect(1);
+    rig.send(2, ptz(&[PtzCommand::Up, PtzCommand::Left], PtzAction::Stop));
+    // The channel list is the only answer: a retry that works is no failure.
+    rig.send(3, Command::LoadChannels);
+    let got = rig.collect(1);
+    assert!(matches!(got[0].event, Event::Channels(_)), "{got:?}");
+    assert_eq!(ptz_commands(&fake), ["UP:STOP", "LEFT:STOP", "UP:STOP"]);
+}
+
+#[test]
+fn a_stop_that_keeps_failing_is_retried_once_and_reported_once() {
+    let fake = Fake::start(|request| {
+        if request.path.ends_with("/ptzControl") {
+            json!({"meta": {"code": 500}})
+        } else {
+            cloud(request)
+        }
+    });
+    let mut rig = Rig::new(fake.config());
+    rig.send(1, login(PASSWORD));
+    rig.collect(1);
+    rig.send(2, ptz(&[PtzCommand::Up, PtzCommand::Left], PtzAction::Stop));
+    rig.send(3, Command::LoadChannels);
+    let got = rig.collect(2);
+    assert!(
+        matches!(&got[0].event, Event::PtzFailed(m) if m.starts_with("UP STOP: ")),
+        "{got:?}"
+    );
+    assert!(matches!(got[1].event, Event::Channels(_)), "{got:?}");
+    assert_eq!(
+        ptz_commands(&fake),
+        ["UP:STOP", "LEFT:STOP", "UP:STOP", "LEFT:STOP"]
+    );
 }
 
 #[test]
@@ -867,6 +914,25 @@ fn a_stop_is_sent_even_though_its_start_failed() {
     assert_eq!(ptz_commands(&fake), ["RIGHT:START", "RIGHT:STOP"]);
     thread::sleep(Duration::from_millis(50));
     assert_eq!(ptz_commands(&fake).len(), 2, "STOP sent exactly once");
+}
+
+#[test]
+fn a_stop_queued_when_the_backend_is_dropped_still_reaches_the_cloud() {
+    let fake = Fake::start(|request| {
+        if request.body.contains("action=START") {
+            thread::sleep(Duration::from_millis(200));
+        }
+        cloud(request)
+    });
+    let mut rig = Rig::new(fake.config());
+    rig.send(1, login(PASSWORD));
+    rig.collect(1);
+    rig.send(2, ptz(&[PtzCommand::Up], PtzAction::Start));
+    wait_for_paths(&fake, "the START to arrive", 1);
+    // The worker is still busy with the START when the window closes.
+    rig.send(2, ptz(&[PtzCommand::Up], PtzAction::Stop));
+    drop(rig);
+    assert_eq!(ptz_commands(&fake), ["UP:START", "UP:STOP"]);
 }
 
 #[test]

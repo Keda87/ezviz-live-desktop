@@ -176,23 +176,24 @@ impl RequestQueue {
         true
     }
 
-    /// Blocks until a request is available. Returns `None` once closed;
-    /// requests still queued at that point are abandoned.
+    /// Blocks until a request is available. Returns `None` once closed and
+    /// the PTZ STOPs still queued have been handed out.
     pub fn pop(&self) -> Option<Request> {
         let state = lock(&self.state);
         let mut state = self
             .ready
             .wait_while(state, |s| s.items.is_empty() && !s.closed)
             .unwrap_or_else(PoisonError::into_inner);
-        if state.closed {
-            None
-        } else {
-            state.items.pop_front()
-        }
+        state.items.pop_front()
     }
 
+    /// Rejects new requests and abandons the queued ones, except PTZ STOPs:
+    /// without them a camera would keep moving after the app is gone.
     pub fn close(&self) {
-        lock(&self.state).closed = true;
+        let mut state = lock(&self.state);
+        state.closed = true;
+        state.items.retain(|r| ptz_stop_target(r).is_some());
+        drop(state);
         self.ready.notify_all();
     }
 

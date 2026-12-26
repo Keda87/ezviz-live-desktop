@@ -75,10 +75,14 @@ fn close_wakes_a_blocked_pop_and_rejects_pushes() {
 }
 
 #[test]
-fn close_abandons_queued_requests() {
+fn close_abandons_queued_requests_except_ptz_stops() {
     let queue = RequestQueue::new(4);
+    let stop = request(3, ptz("AA1111111", PtzAction::Stop));
     queue.push(request(1, Command::LoadChannels));
+    queue.push(request(2, ptz("AA1111111", PtzAction::Start)));
+    queue.push(stop.clone());
     queue.close();
+    assert_eq!(queue.pop(), Some(stop));
     assert_eq!(queue.pop(), None);
 }
 
