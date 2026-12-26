@@ -85,7 +85,10 @@ fn main() -> eframe::Result {
                 .and_then(|lib| VideoPlayer::new(lib, cc).map_err(|error| error.to_string()))
             {
                 Ok(player) => app.set_player(player, mock.then(|| MOCK_SOURCE.to_owned())),
-                Err(error) => tracing::warn!(%error, "video disabled"),
+                Err(error) => {
+                    tracing::warn!(%error, "video disabled");
+                    app.set_video_unavailable(&error);
+                }
             }
             if let Some(path) = screenshot {
                 app.screenshot_to(path);
