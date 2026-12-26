@@ -1,54 +1,53 @@
-//! Port of the Python stylesheet: palette, `Visuals`, `Style` and the few
-//! widget helpers that need per-state colors.
+//! Neutral dark tokens: palette, `Visuals`, `Style` and the few widget
+//! helpers that need their own colors.
 #![forbid(unsafe_code)]
 
 use egui::{
     Button, Color32, CornerRadius, Frame, Margin, Response, RichText, Stroke, Style, TextStyle, Ui,
-    Vec2, WidgetText,
+    Vec2,
 };
 
-/// Corner radius of the side panel and the video card.
-pub const PANEL_RADIUS: u8 = 14;
-/// Corner radius of buttons, list rows, inputs and the status label.
+/// Corner radius of floating panels and dialogs.
+pub const PANEL_RADIUS: u8 = 12;
+/// Corner radius of buttons, list rows and inputs.
 pub const CONTROL_RADIUS: u8 = 8;
-/// Width of the side panel, border included.
-pub const SIDEBAR_WIDTH: f32 = 340.0;
-/// Gap between the window edge and the panels, and between the panels.
-pub const WINDOW_MARGIN: i8 = 16;
-pub const PANEL_GAP: i8 = 14;
-pub const PANEL_PADDING: i8 = 16;
+/// Width of the sidebar.
+pub const SIDEBAR_WIDTH: f32 = 220.0;
+/// Inner margin of the sidebar.
+pub const PANEL_PADDING: i8 = 12;
+/// Distance of floating controls from the video edges.
+pub const MARGIN: f32 = 16.0;
 
 const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-pub const WINDOW: Color32 = rgb(0x0d1117);
-pub const PANEL: Color32 = rgb(0x151b24);
-pub const BORDER: Color32 = rgb(0x273142);
-pub const TEXT: Color32 = rgb(0xdbe4ee);
-pub const TITLE: Color32 = rgb(0xf8fafc);
-pub const MUTED: Color32 = rgb(0x8290a3);
-pub const SECTION: Color32 = rgb(0x8b98a8);
-pub const ACCENT: Color32 = rgb(0x2563eb);
-pub const ACCENT_BORDER: Color32 = rgb(0x3b82f6);
-pub const ACCENT_HOVER: Color32 = rgb(0x1d4ed8);
-pub const ACCENT_PRESSED: Color32 = rgb(0x1e40af);
-pub const SELECTION: Color32 = rgb(0x1d4ed8);
-pub const BUTTON_FILL: Color32 = rgb(0x202938);
-pub const BUTTON_BORDER: Color32 = rgb(0x334155);
-pub const BUTTON_TEXT: Color32 = rgb(0xe6edf3);
-pub const BUTTON_HOVER: Color32 = rgb(0x283445);
-pub const BUTTON_HOVER_BORDER: Color32 = rgb(0x475569);
-pub const BUTTON_PRESSED: Color32 = rgb(0x17202d);
-pub const SECONDARY_TEXT: Color32 = rgb(0x94a3b8);
-pub const LIST_TEXT: Color32 = rgb(0xcbd5e1);
-pub const LIST_HOVER: Color32 = rgb(0x1e2938);
+/// Video area behind the picture and the state messages.
+pub const WINDOW: Color32 = rgb(0x141414);
+/// Sidebar and dialogs.
+pub const PANEL: Color32 = rgb(0x1c1c1c);
+pub const BORDER: Color32 = rgb(0x333333);
+pub const TEXT: Color32 = rgb(0xe8e8e8);
+pub const MUTED: Color32 = rgb(0xa3a3a3);
+/// The one accent: selection and the primary button.
+pub const ACCENT: Color32 = rgb(0x3b82f6);
+pub const ACCENT_HOVER: Color32 = rgb(0x5a97f7);
+/// Text on [`ACCENT`]; white would only reach 3.7:1.
+pub const ON_ACCENT: Color32 = rgb(0x0a0a0a);
+/// [`ACCENT`] at low opacity: selected rows.
+pub const ACCENT_TINT: Color32 = Color32::from_rgba_premultiplied(15, 33, 62, 64);
+pub const ERROR: Color32 = rgb(0xf87171);
+pub const ONLINE: Color32 = rgb(0x22c55e);
+pub const OFFLINE: Color32 = rgb(0x6b6b6b);
+pub const LIVE: Color32 = rgb(0xef4444);
+pub const BUTTON_FILL: Color32 = rgb(0x2a2a2a);
+pub const BUTTON_TEXT: Color32 = TEXT;
+pub const BUTTON_HOVER: Color32 = rgb(0x363636);
+pub const BUTTON_PRESSED: Color32 = rgb(0x454545);
 /// Semi-transparent backdrop of everything floating over the video.
 pub const FLOAT: Color32 = Color32::from_rgba_premultiplied(17, 17, 17, 220);
 pub const DISABLED_TEXT: Color32 = rgb(0x7a7a7a);
-pub const INPUT_FILL: Color32 = rgb(0x0f141c);
-pub const STATUS_FILL: Color32 = rgb(0x101722);
-pub const STATUS_BORDER: Color32 = rgb(0x243043);
+pub const INPUT_FILL: Color32 = rgb(0x121212);
 
 fn radius(value: u8) -> CornerRadius {
     CornerRadius::same(value)
@@ -72,38 +71,23 @@ pub fn configure(style: &mut Style) {
     visuals.menu_corner_radius = radius(CONTROL_RADIUS);
     visuals.extreme_bg_color = INPUT_FILL;
     visuals.faint_bg_color = PANEL;
-    visuals.selection.bg_fill = SELECTION;
-    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.selection.bg_fill = ACCENT_TINT;
+    visuals.selection.stroke = Stroke::new(1.0, TEXT);
 
     let widgets = &mut visuals.widgets;
     widgets.noninteractive.bg_fill = PANEL;
     widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
     widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-    for (state, fill, border, text) in [
-        (
-            &mut widgets.inactive,
-            BUTTON_FILL,
-            BUTTON_BORDER,
-            BUTTON_TEXT,
-        ),
-        (
-            &mut widgets.hovered,
-            BUTTON_HOVER,
-            BUTTON_HOVER_BORDER,
-            BUTTON_TEXT,
-        ),
-        (
-            &mut widgets.active,
-            BUTTON_PRESSED,
-            BUTTON_HOVER_BORDER,
-            BUTTON_TEXT,
-        ),
-        (&mut widgets.open, BUTTON_FILL, BUTTON_BORDER, BUTTON_TEXT),
+    for (state, fill) in [
+        (&mut widgets.inactive, BUTTON_FILL),
+        (&mut widgets.hovered, BUTTON_HOVER),
+        (&mut widgets.active, BUTTON_PRESSED),
+        (&mut widgets.open, BUTTON_FILL),
     ] {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
-        state.bg_stroke = Stroke::new(1.0, border);
-        state.fg_stroke = Stroke::new(1.0, text);
+        state.bg_stroke = Stroke::new(1.0, BORDER);
+        state.fg_stroke = Stroke::new(1.0, TEXT);
         state.corner_radius = radius(CONTROL_RADIUS);
         state.expansion = 0.0;
     }
@@ -132,117 +116,71 @@ pub fn configure(style: &mut Style) {
         .size = 11.0;
 }
 
-/// The page background that surrounds the two cards.
-pub fn root_frame() -> Frame {
-    Frame::new().fill(WINDOW)
-}
-
-/// Background and border of the sidebar card.
-pub fn side_card_frame() -> Frame {
-    Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(radius(PANEL_RADIUS))
-        .inner_margin(Margin::same(PANEL_PADDING))
-}
-
-/// The black video card with its 1 px border.
-pub fn video_card_frame() -> Frame {
-    Frame::new()
-        .fill(Color32::BLACK)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(radius(PANEL_RADIUS))
-}
-
 pub fn title(text: &str) -> RichText {
-    RichText::new(text).size(22.0).strong().color(TITLE)
+    RichText::new(text).size(18.0).strong()
 }
 
 pub fn dialog_title(text: &str) -> RichText {
-    RichText::new(text).size(20.0).strong().color(TITLE)
+    RichText::new(text).size(20.0).strong()
 }
 
 pub fn subtitle(text: &str) -> RichText {
-    RichText::new(text).size(11.0).color(MUTED)
+    RichText::new(text).size(12.0).color(MUTED)
 }
 
 pub fn section_label(text: &str) -> RichText {
     RichText::new(text)
-        .size(10.0)
+        .size(11.0)
         .strong()
-        .color(SECTION)
+        .color(MUTED)
         .extra_letter_spacing(1.0)
 }
 
-/// Runs `add` with the button colors of one variant.
-fn with_button_colors<R>(
-    ui: &mut Ui,
-    colors: [(Color32, Color32); 3],
-    text: Color32,
-    add: impl FnOnce(&mut Ui) -> R,
-) -> R {
+/// Full-width accent button (dialog submit and OK).
+pub fn primary_button(ui: &mut Ui, enabled: bool, text: &str) -> Response {
     ui.scope(|ui| {
         let widgets = &mut ui.visuals_mut().widgets;
-        for (state, (fill, border)) in [
-            &mut widgets.inactive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-        ]
-        .into_iter()
-        .zip(colors)
-        {
+        for (state, fill) in [
+            (&mut widgets.inactive, ACCENT),
+            (&mut widgets.hovered, ACCENT_HOVER),
+            (&mut widgets.active, ACCENT),
+        ] {
             state.weak_bg_fill = fill;
             state.bg_fill = fill;
-            state.bg_stroke = Stroke::new(1.0, border);
-            state.fg_stroke = Stroke::new(1.0, text);
+            state.bg_stroke = Stroke::NONE;
         }
-        add(ui)
+        let color = if enabled { ON_ACCENT } else { DISABLED_TEXT };
+        let text = RichText::new(text).strong().color(color);
+        let width = ui.available_width();
+        ui.add_enabled(enabled, Button::new(text).min_size(Vec2::new(width, 36.0)))
     })
     .inner
 }
 
-/// Full-width blue button (Start/Stop, dialog OK).
-pub fn primary_button(ui: &mut Ui, enabled: bool, text: impl Into<WidgetText>) -> Response {
-    let text = text.into();
-    let colors = [
-        (ACCENT, ACCENT_BORDER),
-        (ACCENT_HOVER, ACCENT_BORDER),
-        (ACCENT_PRESSED, ACCENT_BORDER),
-    ];
-    with_button_colors(ui, colors, Color32::WHITE, |ui| {
-        let width = ui.available_width();
-        let button = Button::new(text.strong()).min_size(Vec2::new(width, 34.0));
-        ui.add_enabled(enabled, button)
-    })
+/// Full-width quiet button (`Batal`, `Login ulang`).
+pub fn secondary_button(ui: &mut Ui, text: &str) -> Response {
+    let width = ui.available_width();
+    ui.add(
+        Button::new(text)
+            .fill(Color32::TRANSPARENT)
+            .min_size(Vec2::new(width, 36.0)),
+    )
 }
 
-/// Full-width transparent button (`Login ulang`).
-pub fn secondary_button(ui: &mut Ui, enabled: bool, text: impl Into<WidgetText>) -> Response {
-    let colors = [
-        (Color32::TRANSPARENT, BUTTON_BORDER),
-        (LIST_HOVER, BUTTON_HOVER_BORDER),
-        (BUTTON_PRESSED, BUTTON_HOVER_BORDER),
-    ];
-    with_button_colors(ui, colors, SECONDARY_TEXT, |ui| {
-        let width = ui.available_width();
-        let button = Button::new(text).min_size(Vec2::new(width, 34.0));
-        ui.add_enabled(enabled, button)
-    })
-}
-
-/// The status line: a bordered box with wrapped muted text, at least 44 px high.
-pub fn status_label(ui: &mut Ui, text: &str) -> Response {
+/// Frame of a panel floating over the video.
+pub fn float_frame() -> Frame {
     Frame::new()
-        .fill(STATUS_FILL)
-        .stroke(Stroke::new(1.0, STATUS_BORDER))
-        .corner_radius(radius(CONTROL_RADIUS))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(28.0);
-            ui.add(egui::Label::new(RichText::new(text).color(SECONDARY_TEXT)).wrap());
-        })
-        .response
+        .fill(FLOAT)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(radius(PANEL_RADIUS))
+        .inner_margin(Margin::same(10))
+}
+
+/// Frame of the modal dialogs.
+pub fn dialog_frame(style: &Style) -> Frame {
+    Frame::popup(style)
+        .corner_radius(radius(PANEL_RADIUS))
+        .inner_margin(Margin::same(20))
 }
 
 #[cfg(test)]

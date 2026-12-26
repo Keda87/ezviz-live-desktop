@@ -4,8 +4,9 @@ use egui::{Event, Modifiers, PointerButton, Pos2, Role, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
-use ezviz_live::state::{Channel, Intent, PtzDirection, Secret};
+use ezviz_live::state::{AppState, Channel, Intent, PtzDirection, Secret, Session, Stream};
 use ezviz_live::ui::login::{self, LoginForm, Step};
+use ezviz_live::ui::overlay::Overlay;
 use ezviz_live::ui::ptz::PtzPad;
 use ezviz_live::ui::sidebar::{self, SidebarView};
 use ezviz_live::ui::{theme, video};
@@ -136,9 +137,6 @@ fn a_disabled_pad_never_presses_and_disabling_releases() {
 struct SidebarProbe {
     channels: Vec<Channel>,
     selected: Option<usize>,
-    running: bool,
-    toggle_enabled: bool,
-    pad: PtzPad,
     intents: Vec<Intent>,
 }
 
@@ -158,7 +156,7 @@ fn sidebar_harness(probe: SidebarProbe) -> Harness<'static, SidebarProbe> {
 
 fn sidebar_harness_with_dt(probe: SidebarProbe, step_dt: f32) -> Harness<'static, SidebarProbe> {
     let mut harness = Harness::builder()
-        .with_size(vec2(340.0, 800.0))
+        .with_size(vec2(220.0, 800.0))
         .with_step_dt(step_dt)
         .build_ui_state(
             |ui, p: &mut SidebarProbe| {
@@ -166,13 +164,8 @@ fn sidebar_harness_with_dt(probe: SidebarProbe, step_dt: f32) -> Harness<'static
                 let view = SidebarView {
                     channels: &p.channels,
                     selected: p.selected,
-                    speed: 4,
-                    toggle_label: if p.running { "Stop" } else { "Start" },
-                    toggle_enabled: p.toggle_enabled,
-                    ptz_enabled: p.selected.is_some(),
-                    status: "Siap. Pilih kamera lalu klik Start.",
                 };
-                let intents = sidebar::show(ui, &view, &mut p.pad);
+                let intents = sidebar::show(ui, &view);
                 p.intents.extend(intents);
             },
             probe,
@@ -189,9 +182,6 @@ fn sample_probe() -> SidebarProbe {
             camera("Halaman", "CC3333333", false, false),
         ],
         selected: Some(0),
-        running: false,
-        toggle_enabled: true,
-        pad: PtzPad::default(),
         intents: Vec::new(),
     }
 }
@@ -201,13 +191,9 @@ fn sidebar_shows_every_label_of_the_parity_inventory() {
     let harness = sidebar_harness(sample_probe());
     for label in [
         "EZVIZ Live",
-        "Live view kamera cloud",
         "KAMERA",
-        "KONTROL PTZ",
-        "Kecepatan PTZ",
-        "Start",
+        "AKUN",
         "Login ulang",
-        "Siap. Pilih kamera lalu klik Start.",
         "Garasi  (AA1111111 ch1)",
         "Teras  (BB2222222 ch1)",
         "Halaman  (CC3333333 ch1) — offline",
@@ -218,7 +204,6 @@ fn sidebar_shows_every_label_of_the_parity_inventory() {
         harness.query_by_label("Halaman  (CC3333333 ch1)").is_none(),
         "offline row has the suffix"
     );
-    assert!(harness.query_by_label("Stop").is_none());
 }
 
 #[test]
@@ -249,11 +234,48 @@ fn clicking_a_row_selects_it_and_double_clicking_toggles() {
 }
 
 #[test]
-fn start_button_follows_the_enabled_flag_and_the_label() {
-    let mut probe = sample_probe();
-    probe.toggle_enabled = false;
-    probe.selected = None;
-    let mut harness = sidebar_harness(probe);
+fn login_ulang_button_emits_relogin() {
+    let mut harness = sidebar_harness(sample_probe());
+    harness.get_by_label("Login ulang").click();
+    harness.run();
+    assert_eq!(harness.state().intents, vec![Intent::Relogin]);
+}
+
+// --------------------------------------------------------------- overlay
+
+struct OverlayProbe {
+    overlay: Overlay,
+    state: AppState,
+    intents: Vec<Intent>,
+}
+
+fn overlay_harness() -> Harness<'static, OverlayProbe> {
+    let mut state = AppState::new();
+    state.session = Session::Ready;
+    state.channels = sample_probe().channels;
+    let probe = OverlayProbe {
+        overlay: Overlay::default(),
+        state,
+        intents: Vec::new(),
+    };
+    let mut harness = Harness::builder()
+        .with_size(vec2(680.0, 560.0))
+        .build_ui_state(
+            |ui, p: &mut OverlayProbe| {
+                theme::apply(ui.ctx());
+                let video = ui.max_rect();
+                let intents = p.overlay.show(ui.ctx(), video, &p.state, "Garasi");
+                p.intents.extend(intents);
+            },
+            probe,
+        );
+    harness.run();
+    harness
+}
+
+#[test]
+fn start_button_is_disabled_without_a_selection_and_stop_toggles() {
+    let mut harness = overlay_harness();
     assert!(harness.get_by_label("Start").accesskit_node().is_disabled());
     harness.get_by_label("Start").click();
     harness.run();
@@ -262,8 +284,8 @@ fn start_button_follows_the_enabled_flag_and_the_label() {
         "disabled button emits nothing"
     );
 
-    harness.state_mut().toggle_enabled = true;
-    harness.state_mut().running = true;
+    harness.state_mut().state.selected = Some(0);
+    harness.state_mut().state.stream = Stream::Playing;
     harness.run();
     let stop = harness.get_by_label("Stop");
     assert!(!stop.accesskit_node().is_disabled());
@@ -273,23 +295,27 @@ fn start_button_follows_the_enabled_flag_and_the_label() {
 }
 
 #[test]
-fn login_ulang_button_and_speed_selector_emit_intents() {
-    let mut harness = sidebar_harness(sample_probe());
-    harness.get_by_label("Login ulang").click();
-    harness.run();
-    assert_eq!(harness.state().intents, vec![Intent::Relogin]);
-
-    harness.state_mut().intents.clear();
+fn speed_selector_emits_the_chosen_speed() {
+    let mut harness = overlay_harness();
     harness.get_by_role(Role::ComboBox).click();
     harness.run();
     assert!(
         harness.state().intents.is_empty(),
         "opening the list emits nothing"
     );
-    let seven = harness.get_by_label("7");
-    seven.click_accesskit();
+    harness.get_by_label("7").click_accesskit();
     harness.run();
     assert_eq!(harness.state().intents, vec![Intent::SetSpeed(7)]);
+}
+
+#[test]
+fn floating_controls_do_not_overlap_at_the_minimum_window_size() {
+    let harness = overlay_harness();
+    let start = harness.get_by_label("Start").rect();
+    let speed = harness.get_by_role(Role::ComboBox).rect();
+    let pad = harness.get_by_label("PTZ bawah kiri").rect();
+    assert!(!start.intersects(speed), "{start:?} {speed:?}");
+    assert!(!speed.intersects(pad), "{speed:?} {pad:?}");
 }
 
 // ----------------------------------------------------------------- login

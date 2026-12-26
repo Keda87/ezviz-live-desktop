@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod login;
+pub mod overlay;
 pub mod ptz;
 pub mod sidebar;
 pub mod theme;

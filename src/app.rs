@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use egui::{CentralPanel, Margin, Panel, ViewportCommand};
+use egui::{CentralPanel, Frame, Margin, Panel, ViewportCommand};
 
 use crate::backend::Backend;
 use crate::player::mpv::PlayerEvent as MpvEvent;
@@ -17,7 +17,7 @@ use crate::state::{
     reduce,
 };
 use crate::ui::login::{self, LoginForm};
-use crate::ui::ptz::PtzPad;
+use crate::ui::overlay::Overlay;
 use crate::ui::sidebar::{self, SidebarView};
 use crate::ui::{theme, video};
 
@@ -42,7 +42,9 @@ pub struct App {
     state: AppState,
     /// `None` only after `on_exit` dropped (and joined) the backend.
     backend: Option<Box<dyn Backend>>,
-    pad: PtzPad,
+    overlay: Overlay,
+    /// Name of the camera that is streaming (the selection may move on).
+    live_name: String,
     form: LoginForm,
     focused: bool,
     screenshot: Option<ScreenshotJob>,
@@ -60,7 +62,8 @@ impl App {
         let mut app = Self {
             state: AppState::new(),
             backend: Some(backend),
-            pad: PtzPad::default(),
+            overlay: Overlay::default(),
+            live_name: String::new(),
             form: LoginForm::default(),
             focused: true,
             screenshot: None,
@@ -112,7 +115,17 @@ impl App {
     pub fn dispatch(&mut self, input: Input, now: Instant) {
         let mut queue = VecDeque::from([input]);
         while let Some(input) = queue.pop_front() {
-            for effect in reduce(&mut self.state, input, now) {
+            let was_running = self.state.stream_running();
+            let effects = reduce(&mut self.state, input, now);
+            if !was_running
+                && self.state.stream_running()
+                && let Some(channel) = self.state.selected_channel()
+            {
+                sidebar::split_label(&channel.label)
+                    .0
+                    .clone_into(&mut self.live_name);
+            }
+            for effect in effects {
                 match effect {
                     Effect::Send(request) => {
                         if let Some(backend) = self.backend.as_mut() {
@@ -192,7 +205,7 @@ impl App {
         }
     }
 
-    /// Paints the video into the card rectangle that `draw` recorded.
+    /// Paints the video into the rectangle that `draw` recorded.
     fn paint_video(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let (Some(rect), Some(player)) = (self.video_rect, self.player.as_mut()) else {
             return;
@@ -211,39 +224,32 @@ impl App {
     /// `App::ui`: draw everything, then apply the intents it produced.
     pub fn draw(&mut self, ui: &mut egui::Ui, now: Instant) {
         let mut intents = Vec::new();
-        let sidebar_outer = theme::SIDEBAR_WIDTH + f32::from(theme::WINDOW_MARGIN);
-        Panel::left("sidebar")
-            .exact_size(sidebar_outer)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(theme::root_frame().inner_margin(Margin {
-                left: theme::WINDOW_MARGIN,
-                right: 0,
-                top: theme::WINDOW_MARGIN,
-                bottom: theme::WINDOW_MARGIN,
-            }))
-            .show(ui, |ui| {
-                theme::side_card_frame().show(ui, |ui| {
-                    ui.set_width(
-                        theme::SIDEBAR_WIDTH - 2.0 - 2.0 * f32::from(theme::PANEL_PADDING),
-                    );
-                    ui.set_min_height(ui.available_height());
+        if self.overlay.sidebar_visible {
+            Panel::left("sidebar")
+                .exact_size(theme::SIDEBAR_WIDTH)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(theme::PANEL)
+                        .inner_margin(Margin::same(theme::PANEL_PADDING)),
+                )
+                .show(ui, |ui| {
                     let view = SidebarView::from_state(&self.state);
-                    intents.extend(sidebar::show(ui, &view, &mut self.pad));
+                    intents.extend(sidebar::show(ui, &view));
                 });
-            });
-        CentralPanel::default()
-            .frame(theme::root_frame().inner_margin(Margin {
-                left: theme::PANEL_GAP,
-                right: theme::WINDOW_MARGIN,
-                top: theme::WINDOW_MARGIN,
-                bottom: theme::WINDOW_MARGIN,
-            }))
-            .show(ui, |ui| {
-                self.video_rect = Some(video::show(ui));
-            });
+        }
+        let video_rect = CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ui, video::show)
+            .inner;
+        self.video_rect = Some(video_rect);
 
         let ctx = ui.ctx().clone();
+        intents.extend(
+            self.overlay
+                .show(&ctx, video_rect, &self.state, &self.live_name),
+        );
         if self.state.login_open {
             let step = login::step_of(&self.state.session);
             intents.extend(login::show(&ctx, &mut self.form, step));

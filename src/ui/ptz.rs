@@ -91,8 +91,12 @@ impl PtzPad {
     /// it held.
     pub fn show(&mut self, ui: &mut Ui, enabled: bool) -> Vec<Intent> {
         let (pad, _) = ui.allocate_exact_size(Vec2::splat(DIAMETER), Sense::hover());
-        ui.painter()
-            .circle_filled(pad.center(), DIAMETER / 2.0, theme::FLOAT);
+        ui.painter().circle(
+            pad.center(),
+            DIAMETER / 2.0,
+            theme::FLOAT,
+            Stroke::new(1.0, theme::BORDER),
+        );
         ui.painter().circle_filled(pad.center(), 6.0, theme::BORDER);
         let mut current = None;
         for direction in PtzDirection::ALL {
@@ -114,7 +118,7 @@ fn pad_button(ui: &mut Ui, pad: Pos2, direction: PtzDirection, enabled: bool) ->
         Sense::hover()
     };
     let rect = Rect::from_center_size(pad + vector(direction) * RING, Vec2::splat(TARGET));
-    let response = ui.interact(rect, ui.id().with(label(direction)), sense);
+    let response = ui.interact(rect, ui.scope_id().with(label(direction)), sense);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label(direction)));
     let held = enabled && response.dragged();
     let fill = if held {

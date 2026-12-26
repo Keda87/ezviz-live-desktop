@@ -275,3 +275,17 @@ fn cancelling_the_login_dialog_clears_the_typed_password() {
     harness.run();
     assert!(harness.state().form().password.is_empty());
 }
+
+#[test]
+fn hiding_the_sidebar_keeps_the_controls_and_it_can_be_shown_again() {
+    let mut harness = ready_harness();
+    harness.get_by_label("Sembunyikan sidebar").click();
+    harness.run();
+    assert!(harness.query_by_label(GARASI).is_none());
+    assert!(harness.query_by_label("Login ulang").is_none());
+    harness.get_by_label("Start");
+    harness.get_by_label("PTZ atas");
+    harness.get_by_label("Tampilkan sidebar").click();
+    harness.run();
+    harness.get_by_label(GARASI);
+}
