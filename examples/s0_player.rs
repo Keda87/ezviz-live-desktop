@@ -132,8 +132,9 @@ impl SelfTest {
 }
 
 struct App {
-    mpv: Option<Mpv>,
+    // Field order is drop order (R5): renderer before the core.
     renderer: Option<VideoRenderer>,
+    mpv: Option<Mpv>,
     test: Option<SelfTest>,
     status: String,
     loaded: bool,
@@ -141,22 +142,6 @@ struct App {
     rect: egui::Rect,
     gl_current_in_ui: Option<bool>,
     gl_current_in_exit: Option<bool>,
-}
-
-/// Probes whether a GL context is current: `glGenTextures` without a current
-/// context leaves the name at 0, which glow reports as an error.
-fn gl_is_current(gl: &glow::Context) -> bool {
-    // SAFETY: if no context is current, GL dispatchers treat the call as a
-    // no-op; if one is, the texture is created and deleted right away.
-    unsafe {
-        match gl.create_texture() {
-            Ok(texture) => {
-                gl.delete_texture(texture);
-                true
-            }
-            Err(_) => false,
-        }
-    }
 }
 
 impl App {
@@ -298,7 +283,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.gl_current_in_ui.is_none() {
-            self.gl_current_in_ui = frame.gl().map(|gl| gl_is_current(gl));
+            // eframe's Glow backend guarantees the context is current here.
+            self.gl_current_in_ui = Some(frame.gl().is_some());
         }
         self.frames += 1;
         self.drain_events();
@@ -339,13 +325,22 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
-        self.gl_current_in_exit = gl.map(gl_is_current);
+        // eframe passes Some(gl) with the context current, or None.
+        self.gl_current_in_exit = Some(gl.is_some());
         match (self.renderer.take(), gl) {
-            (Some(mut renderer), Some(gl)) => renderer.free(gl),
-            (Some(_), None) => eprintln!("on_exit without a GL context; render context leaks"),
-            (None, _) => {}
+            (Some(mut renderer), Some(gl)) => {
+                renderer.free(gl);
+                drop(self.mpv.take());
+            }
+            (Some(renderer), None) => {
+                // No GL context: freeing the render context would be undefined.
+                // Leak the renderer's mpv context and the core on purpose.
+                eprintln!("on_exit without a GL context; leaking render context and core");
+                drop(renderer); // its Drop leaks the context, clears the callback
+                std::mem::forget(self.mpv.take());
+            }
+            (None, _) => drop(self.mpv.take()),
         }
-        drop(self.mpv.take());
         println!("GL current in ui(): {:?}", self.gl_current_in_ui);
         println!("GL current in on_exit(): {:?}", self.gl_current_in_exit);
         if self.test.is_some() {
@@ -360,6 +355,7 @@ impl eframe::App for App {
 }
 
 fn main() -> ExitCode {
+    ezviz_live::player::mpv::init_numeric_locale();
     let args = match parse_args() {
         Ok(args) => args,
         Err(message) => {

@@ -75,11 +75,29 @@ impl VideoPlayer {
         }
     }
 
+    /// True while the render context is still alive (`free` not yet called).
+    fn render_context_alive(&self) -> bool {
+        self.renderer.is_some()
+    }
+
     /// Frees GL resources, then the core. GL context must be current.
     pub fn free(&mut self, gl: &eframe::glow::Context) {
         if let Some(mut renderer) = self.renderer.take() {
             renderer.free(gl);
         }
         drop(self.mpv.take());
+    }
+}
+
+impl Drop for VideoPlayer {
+    /// Reached with the renderer still present when `free` never ran (no GL
+    /// context at exit). The render context is then leaked by the renderer's
+    /// own `Drop`; destroying the core with a live render context would block,
+    /// so the core is leaked too. The process is exiting anyway.
+    fn drop(&mut self) {
+        if self.render_context_alive() {
+            tracing::error!("VideoPlayer dropped without free(); leaking the mpv core");
+            std::mem::forget(self.mpv.take());
+        }
     }
 }

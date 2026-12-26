@@ -18,6 +18,8 @@ use ezviz_live::ui::theme;
 const MOCK_SOURCE: &str = "av://lavfi:smptebars=size=640x360:rate=30";
 
 fn main() -> eframe::Result {
+    // Before any thread exists: setlocale is not thread-safe.
+    ezviz_live::player::mpv::init_numeric_locale();
     let cli = match cli::parse(std::env::args().skip(1)) {
         Ok(cli) => cli,
         Err(CliError::Help) => {

@@ -279,10 +279,26 @@ impl VideoRenderer {
 }
 
 impl Drop for VideoRenderer {
+    /// Dropped without `free(gl)`, so no GL context is known to be current.
+    /// `mpv_render_context_free` runs GL calls (undefined without a current
+    /// context), so the render context and the framebuffer are deliberately
+    /// leaked. Only the update callback is cleared (not a GL call), because it
+    /// points into memory this value is about to drop. The owner must then not
+    /// destroy the core either (it would wait on the live render context), see
+    /// `VideoPlayer`'s `Drop`.
     fn drop(&mut self) {
-        if self.context.is_some() {
-            tracing::error!("VideoRenderer dropped without free(); GL objects are leaked");
-            self.free_context();
+        if let Some(context) = self.context.take() {
+            tracing::error!(
+                "VideoRenderer dropped without free(); leaking the mpv render context and GL objects"
+            );
+            // SAFETY: valid render context, clearing its callback needs no GL.
+            unsafe {
+                (self.lib.api().render_context_set_update_callback)(
+                    context.as_ptr(),
+                    None,
+                    std::ptr::null_mut(),
+                );
+            }
         }
     }
 }

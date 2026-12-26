@@ -216,7 +216,10 @@ pub fn load_from(path: &Path) -> Result<Arc<Libmpv>, String> {
     // SAFETY: loading a shared library runs its initialisers. libmpv is a
     // well-behaved library, and the path comes from the fixed search order
     // (or from the user's own EZVIZ_LIBMPV).
-    let library = unsafe { Library::new(path) }.map_err(|e| e.to_string())?;
+    //
+    // Wrapped at once: libmpv must never be `dlclose`d (R5), and that includes
+    // the error paths below (missing symbol, wrong major version).
+    let library = ManuallyDrop::new(unsafe { Library::new(path) }.map_err(|e| e.to_string())?);
     let api = resolve_api(&library)?;
     // SAFETY: `client_api_version` was just resolved from this library, takes
     // no arguments and has no preconditions.
@@ -228,7 +231,7 @@ pub fn load_from(path: &Path) -> Result<Arc<Libmpv>, String> {
         api,
         path: path.to_path_buf(),
         version,
-        _library: ManuallyDrop::new(library),
+        _library: library,
     }))
 }
 
@@ -358,6 +361,37 @@ mod tests {
     fn a_library_without_mpv_symbols_names_the_missing_symbol() {
         let reason = load_from(Path::new("libc.so.6")).unwrap_err();
         assert!(reason.contains("mpv_client_api_version"), "{reason}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn probe_opens(name: &str) -> bool {
+        // SAFETY: plain system libraries with benign initialisers; opened and
+        // closed again so the real test starts from an unmapped state.
+        unsafe { Library::new(name) }.is_ok_and(|library| library.close().is_ok())
+    }
+
+    /// A candidate that opens but fails the symbol check must stay mapped:
+    /// dropping the `Library` would `dlclose` it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rejected_library_is_never_unloaded() {
+        fn mapped(name: &str) -> bool {
+            std::fs::read_to_string("/proc/self/maps")
+                .map(|maps| maps.lines().any(|line| line.contains(name)))
+                .unwrap_or(false)
+        }
+        // Pick a system library nothing else in this process has loaded.
+        let Some(name) = ["libz.so.1", "libresolv.so.2", "libanl.so.1", "libutil.so.1"]
+            .into_iter()
+            .find(|name| !mapped(name) && probe_opens(name))
+        else {
+            eprintln!("SKIPPED a_rejected_library_is_never_unloaded: no probe library");
+            return;
+        };
+        assert!(!mapped(name), "probe library must start unmapped");
+        let reason = load_from(Path::new(name)).unwrap_err();
+        assert!(reason.contains("mpv_client_api_version"), "{reason}");
+        assert!(mapped(name), "{name} was dlclosed after a failed load");
     }
 
     #[test]

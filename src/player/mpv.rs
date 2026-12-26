@@ -64,6 +64,8 @@ pub enum MpvError {
     },
     /// An argument contained an interior NUL byte.
     InvalidString(String),
+    /// The event thread could not be spawned.
+    Thread(String),
 }
 
 impl fmt::Display for MpvError {
@@ -76,6 +78,7 @@ impl fmt::Display for MpvError {
                 message,
             } => write!(f, "{call} failed: {message} ({code})"),
             MpvError::InvalidString(s) => write!(f, "string contains a NUL byte: {s:?}"),
+            MpvError::Thread(e) => write!(f, "cannot spawn the mpv event thread: {e}"),
         }
     }
 }
@@ -115,7 +118,7 @@ impl Mpv {
         options: &[(&str, &str)],
         on_event: impl Fn() + Send + 'static,
     ) -> Result<Self, MpvError> {
-        force_c_numeric_locale();
+        init_numeric_locale();
         let api = *lib.api();
         // SAFETY: `create` was resolved from the loaded library and has no preconditions.
         let raw = unsafe { (api.create)() };
@@ -159,7 +162,14 @@ impl Mpv {
             std::thread::Builder::new()
                 .name("mpv-events".into())
                 .spawn(move || event_loop(&lib, handle, &stop, &tx, &on_event))
-                .expect("spawning the mpv event thread")
+        };
+        let thread = match thread {
+            Ok(thread) => thread,
+            Err(error) => {
+                // SAFETY: valid handle, no thread uses it.
+                unsafe { (api.terminate_destroy)(handle.as_ptr()) };
+                return Err(MpvError::Thread(error.to_string()));
+            }
         };
         Ok(Self {
             lib,
@@ -370,30 +380,27 @@ fn check(lib: &Libmpv, call: &str, code: c_int) -> Result<(), MpvError> {
     })
 }
 
-/// libmpv refuses to initialise under a non-"C" `LC_NUMERIC` (it parses and
-/// prints floating point option values with the C library). The Python app
-/// sets it explicitly; so do we. Returns the previous locale name.
-#[cfg(unix)]
-fn force_c_numeric_locale() -> Option<String> {
-    // SAFETY: `setlocale` with a valid NUL-terminated name. It is not
-    // thread-safe against concurrent locale readers; the application creates
-    // `Mpv` once, from the UI thread, before any worker could read the locale.
-    let previous = unsafe { libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr()) };
-    if previous.is_null() {
-        None
-    } else {
-        // SAFETY: non-null result of setlocale is a NUL-terminated string.
-        Some(
-            unsafe { CStr::from_ptr(previous) }
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
-}
-
-#[cfg(not(unix))]
-fn force_c_numeric_locale() -> Option<String> {
-    None
+/// Forces `LC_NUMERIC` to "C", exactly once per process (libmpv refuses to
+/// initialise under another numeric locale: it parses and prints floats with
+/// the C library).
+///
+/// `setlocale` is not thread-safe: it mutates process-global state that other
+/// threads may read. `main` therefore calls this first thing, before any
+/// thread exists; [`Mpv::new`] calls it too (library users, tests), where the
+/// `Once` makes it a no-op after the first call, so concurrent callers cannot
+/// race each other. Nothing else in the crate changes the locale afterwards.
+pub fn init_numeric_locale() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        #[cfg(unix)]
+        // SAFETY: valid NUL-terminated name. The call runs once; it is only
+        // race-free if the process has no other thread reading the locale yet,
+        // which is why `main` calls it before spawning anything. Callers that
+        // use `Mpv` from a multi-threaded host must call this at startup.
+        unsafe {
+            libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr());
+        }
+    });
 }
 
 /// The current `LC_NUMERIC` locale name (diagnostics for the S0 findings).
