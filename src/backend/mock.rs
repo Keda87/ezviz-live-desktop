@@ -5,12 +5,12 @@
 #![forbid(unsafe_code)]
 
 use std::io;
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use super::workers::{CancelToken, RequestQueue};
+use super::workers::{CancelToken, Emitter, RequestQueue};
 use super::{Backend, Wake};
 use crate::state::{Channel, Command, Event, Generation, Request, Response};
 
@@ -89,44 +89,6 @@ impl MockScript {
                 ends_after: None,
             },
             ..Self::instant()
-        }
-    }
-}
-
-/// Sends responses to the UI without ever blocking past cancellation.
-#[derive(Clone)]
-struct Emitter {
-    events: SyncSender<Response>,
-    cancel: Arc<CancelToken>,
-    wake: Wake,
-}
-
-impl Emitter {
-    fn with_cancel(&self, cancel: Arc<CancelToken>) -> Self {
-        Self {
-            cancel,
-            ..self.clone()
-        }
-    }
-
-    /// Returns false when the event could not be delivered because the
-    /// backend is shutting down.
-    fn emit(&self, generation: Generation, event: Event) -> bool {
-        let mut response = Response { generation, event };
-        loop {
-            match self.events.try_send(response) {
-                Ok(()) => {
-                    (self.wake)();
-                    return true;
-                }
-                Err(TrySendError::Full(back)) => {
-                    response = back;
-                    if self.cancel.sleep(Duration::from_millis(5)) {
-                        return false;
-                    }
-                }
-                Err(TrySendError::Disconnected(_)) => return false,
-            }
         }
     }
 }

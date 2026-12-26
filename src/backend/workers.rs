@@ -2,10 +2,12 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use crate::state::{Command, PtzAction, Request};
+use super::Wake;
+use crate::state::{Command, Event, Generation, PtzAction, Request, Response};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -176,6 +178,56 @@ impl RequestQueue {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// Sends responses to the UI without ever blocking past cancellation.
+#[derive(Clone)]
+pub struct Emitter {
+    pub events: SyncSender<Response>,
+    pub cancel: Arc<CancelToken>,
+    pub wake: Wake,
+}
+
+impl Emitter {
+    pub fn with_cancel(&self, cancel: Arc<CancelToken>) -> Self {
+        Self {
+            cancel,
+            ..self.clone()
+        }
+    }
+
+    /// Returns false when the event could not be delivered because the
+    /// backend is shutting down.
+    pub fn emit(&self, generation: Generation, event: Event) -> bool {
+        let mut response = Response { generation, event };
+        loop {
+            match self.events.try_send(response) {
+                Ok(()) => {
+                    (self.wake)();
+                    return true;
+                }
+                Err(TrySendError::Full(back)) => {
+                    response = back;
+                    if self.cancel.sleep(Duration::from_millis(5)) {
+                        return false;
+                    }
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+    }
+
+    /// Queues `event` without waiting; returns false when the queue is full
+    /// or the backend is gone. For callers that must never block (the UI
+    /// thread).
+    pub fn try_emit(&self, generation: Generation, event: Event) -> bool {
+        if self.events.try_send(Response { generation, event }).is_ok() {
+            (self.wake)();
+            true
+        } else {
+            false
+        }
     }
 }
 
