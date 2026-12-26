@@ -75,18 +75,22 @@ fn cache_underrun_is_reported_as_buffering() {
     let Some(lib) = library("cache_underrun_is_reported_as_buffering") else {
         return;
     };
-    // Ask libmpv to wait for 30 s of cache before starting: a 1 s clip can
-    // never provide that, so it enters paused-for-cache until the file ends.
+    // An endless generated source never reaches end of file, so the demuxer
+    // can never be "done" and the cache can never satisfy a one hour wait:
+    // libmpv stays in paused-for-cache however slow the machine is. (A short
+    // clip made this test depend on timing: under load the demuxer reached the
+    // end of the file first and no underrun was reported.)
     let mpv = headless(
         &lib,
         &[
             ("keep-open", "no"),
             ("cache", "yes"),
+            ("demuxer-readahead-secs", "1"),
             ("cache-pause-initial", "yes"),
-            ("cache-pause-wait", "30"),
+            ("cache-pause-wait", "3600"),
         ],
     );
-    mpv.load(SHORT_CLIP).unwrap();
+    mpv.load("av://lavfi:testsrc=size=160x120:rate=25").unwrap();
     let events = collect_until(&mpv, |e| *e == PlayerEvent::Buffering(true));
     assert_eq!(events.last(), Some(&PlayerEvent::Buffering(true)));
 }
