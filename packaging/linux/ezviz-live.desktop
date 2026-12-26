@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=EZVIZ Live
+Comment=Live view and PTZ for EZVIZ cameras
+Exec=ezviz-live
+Icon=ezviz-live
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=camera;cctv;ezviz;
+StartupWMClass=ezviz-live

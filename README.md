@@ -75,6 +75,18 @@ written to the log.
    maks** limits the speed at the rim.
 4. **Login ulang** switches to another account.
 
+## Fedora package
+
+```sh
+cargo install cargo-generate-rpm   # once
+cargo build --release
+cargo generate-rpm
+sudo dnf install ./target/generate-rpm/ezviz-live-*.rpm
+```
+
+The package installs `ezviz-live`, a menu entry and an icon, and pulls in
+libmpv. It targets the Fedora release it was built on or newer.
+
 ## Development
 
 ```sh
