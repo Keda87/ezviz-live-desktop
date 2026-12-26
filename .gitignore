@@ -1,11 +1,6 @@
-# Virtualenv and Python caches
-.venv/
-__pycache__/
-*.py[cod]
-
 # Runtime secrets and logs
 ezviz_token.json
-proxy.log
+ezviz-live-data/
 *.log
 
 # Local tooling

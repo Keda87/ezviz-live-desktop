@@ -1,84 +1,84 @@
-# EZVIZ Desktop Live Viewer
+# EZVIZ Live
 
-Desktop live viewer for EZVIZ built with PySide6 and embedded libmpv. Video is
-served by `pyezvizapi stream proxy` over the VTM/VTDU cloud protocol, so no local
-camera password or Open Platform key is required.
+Desktop live viewer for EZVIZ cameras, written in Rust. It talks to the EZVIZ
+cloud (VTM/VTDU) through the [`ezvizapi`](https://crates.io/crates/ezvizapi)
+crate, so no local camera password and no Open Platform key are needed. Video
+is decoded and shown by libmpv inside an [egui](https://github.com/emilk/egui)
+window; there is no Python, no ffmpeg and no subprocess at runtime.
 
-## Preview
+![EZVIZ Live UI (mock mode, test pattern)](assets/screenshot.png)
 
-![EZVIZ Live Desktop UI](assets/screenshot.png)
+## Features
+
+- Login with email and password, including the MFA code step.
+- Camera list from your account, with offline and encrypted markers.
+- Live view for H.264 and H.265 cameras, encrypted or not.
+- PTZ pad (8 directions, speed 1 to 10): hold to move, release to stop.
+- The token is stored per user with owner-only permissions.
+
+Limitations: no audio yet, and cameras whose encryption key needs a separate
+verification code are not supported in the app. The UI text is Indonesian.
 
 ## Requirements
 
-- Linux with X11 (WSLg works as long as `DISPLAY` is available)
-- Python 3.10+
-- `libmpv` for embedded video
-- `ffmpeg` at `/usr/bin/ffmpeg`
-- Python packages: declared in `pyproject.toml` (`PySide6`, `python-mpv`, `pyezvizapi`)
-- Executable `bin/ffmpeg-fast` (low-latency wrapper for ffmpeg)
+- A recent stable Rust toolchain (edition 2024).
+- libmpv 2.x at runtime (mpv 0.35 or newer), loaded dynamically. You do not need
+  the development headers to build.
+- OpenGL. The video is drawn through libmpv's OpenGL render API.
 
-Example installation on Debian/Ubuntu/WSL (using `uv`):
+Install libmpv, for example:
 
 ```sh
-# Install uv if needed: https://docs.astral.sh/uv/getting-started/installation/
-sudo apt install libmpv-dev ffmpeg
-uv sync --python 3.15
-chmod +x ezviz bin/ffmpeg-fast
+sudo apt install libmpv2          # Debian/Ubuntu
+sudo dnf install mpv-libs         # Fedora (RPM Fusion)
+brew install mpv                  # macOS
 ```
 
-## Running
+If libmpv is missing the app still starts: login, camera list and PTZ work,
+and Start is disabled with a message.
+
+## Build and run
 
 ```sh
-./ezviz
+cargo run --release
 ```
 
-The `./ezviz` launcher automatically uses the interpreter from `.venv/bin/python`.
+Options:
 
-## First login
+| Flag | Meaning |
+|---|---|
+| `--mock` | Use a scripted fake backend and a test-pattern video instead of the cloud |
+| `--portable` | Keep all data in `ezviz-live-data/` next to the executable |
+| `--token-file PATH` | Read and write the token at `PATH` |
+| `--screenshot PATH` | Render a few frames, save a PNG and exit |
 
-1. Enter your EZVIZ email and password.
-2. If EZVIZ requests an MFA code, enter the code sent to your email/phone.
-3. After a successful login, the token is stored in `ezviz_token.json` with mode
-   `600`. This file is listed in `.gitignore`; never commit it or share its
-   contents.
-4. The list of cameras that support VTM is loaded automatically.
+Environment variables:
+
+- `EZVIZ_LIBMPV`: absolute path of the libmpv to load (tried first).
+- `EZVIZ_LOG`: log filter, for example `EZVIZ_LOG=debug` (default `info`).
+
+Without `--portable`, the token and logs live in the per-user data directory
+(`~/.local/share/ezviz-live` on Linux). Tokens, passwords and keys are never
+written to the log.
 
 ## Usage
 
-- Select a camera in the left panel.
-- Click **Start** or double-click the camera to start the live view.
-- Click **Stop** to stop the stream.
-- PTZ buttons send commands while pressed and stop when released.
-- Choose a PTZ speed from 1–10 in the **Kecepatan PTZ** dropdown.
-- **Login ulang** switches accounts/tokens and reloads the camera list.
+1. Start the app and log in. Enter the MFA code if EZVIZ asks for one.
+2. Pick a camera and press **Start** (or double-click it). **Stop** ends the
+   stream.
+3. Hold a PTZ arrow to move the camera and release to stop. The speed selector
+   sets the PTZ speed.
+4. **Login ulang** switches to another account.
 
-Note: the camera must be online and the account must have a VTM resource. Offline
-cameras are marked `— offline`, and Start will not open a stream.
-
-## How it works
-
-When Start is pressed, the app launches:
+## Development
 
 ```sh
-python -m pyezvizapi --token-file ezviz_token.json stream proxy \
-  --serial <serial> --channel <channel> --listen-port 8558 \
-  --ffmpeg-path bin/ffmpeg-fast --no-refresh-vtm
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
 ```
 
-For encrypted cameras, `--decrypt-video` is added. Once port `127.0.0.1:8558` is
-ready, libmpv plays `http://127.0.0.1:8558/<serial>.ts`. Proxy logs are written
-to `proxy.log`.
+Tests that need libmpv skip themselves when it is not installed. Design notes
+and the spike findings are in `docs/superpowers/`.
 
-## Troubleshooting
-
-- **Proxy exits / times out**: check `proxy.log`. Make sure port `8558` is not
-  already in use by another process.
-- **No video**: make sure `libmpv` is installed and the session uses X11/XWayland
-  (`DISPLAY` is available). On Wayland, the app selects the `xcb` backend when
-  `DISPLAY` is set.
-- **FFmpeg fails to launch**: make sure `/usr/bin/ffmpeg` exists and
-  `bin/ffmpeg-fast` is executable.
-- **Login fails / token expired**: click **Login ulang**; delete
-  `ezviz_token.json` to log in from scratch.
-- **No cameras listed**: make sure the account has a VTM resource and the camera
-  is online.
+The app is unofficial and not affiliated with EZVIZ or Hikvision.
