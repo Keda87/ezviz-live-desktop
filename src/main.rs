@@ -17,7 +17,39 @@ use ezviz_live::ui::theme;
 /// Test pattern played in place of the mock backend's `mock://` streams.
 const MOCK_SOURCE: &str = "av://lavfi:smptebars=size=640x360:rate=30";
 
+/// Under WSLg, restarts the app on XWayland. winit draws its own window frame
+/// on Wayland from a shared-memory pool it keeps growing, which segfaults
+/// WSLg's Weston (microsoft/wslg#1386) and takes the connection down with it.
+/// Set `EZVIZ_WAYLAND=1` to stay on Wayland.
+#[cfg(target_os = "linux")]
+fn prefer_x11_under_wsl() {
+    use std::os::unix::process::CommandExt;
+
+    let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    if !(set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"))
+        || !set("DISPLAY")
+        || set("EZVIZ_WAYLAND")
+        || !std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .is_ok_and(|release| release.to_ascii_lowercase().contains("microsoft"))
+    {
+        return;
+    }
+    // winit picks X11 when no Wayland variable is set. Changing our own
+    // environment is `unsafe`, so replace the process instead.
+    let error = match std::env::current_exe() {
+        Ok(exe) => std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .exec(),
+        Err(error) => error,
+    };
+    eprintln!("cannot restart on X11, staying on Wayland: {error}");
+}
+
 fn main() -> eframe::Result {
+    #[cfg(target_os = "linux")]
+    prefer_x11_under_wsl();
     // Before any thread exists: setlocale is not thread-safe.
     ezviz_live::player::mpv::init_numeric_locale();
     let cli = match cli::parse(std::env::args().skip(1)) {
