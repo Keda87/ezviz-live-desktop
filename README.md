@@ -87,6 +87,19 @@ sudo dnf install ./target/generate-rpm/ezviz-live-*.rpm
 The package installs `ezviz-live`, a menu entry and an icon, and pulls in
 libmpv. It targets the Fedora release it was built on or newer.
 
+## macOS app (Apple Silicon)
+
+On the Mac, with Rust and [Homebrew](https://brew.sh) installed:
+
+```sh
+packaging/macos/build-dmg.sh
+```
+
+It builds `target/macos/EZVIZ-Live-<version>-arm64.dmg` with libmpv bundled.
+The app is signed ad hoc and not notarized, so macOS blocks the first launch:
+allow it in **System Settings > Privacy & Security > Open Anyway**. This script
+has not been verified on a Mac yet.
+
 ## Development
 
 ```sh
