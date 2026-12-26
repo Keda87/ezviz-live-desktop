@@ -9,6 +9,7 @@ use std::time::Instant;
 use egui::{CentralPanel, Frame, Margin, Panel, ViewportCommand};
 
 use crate::backend::Backend;
+use crate::buffering::Debounce;
 use crate::player::mpv::PlayerEvent as MpvEvent;
 use crate::player::video::VideoPlayer;
 use crate::screenshot;
@@ -53,6 +54,7 @@ pub struct App {
     /// Plays instead of `mock://` URLs, so the mock backend shows real video.
     mock_source: Option<String>,
     player_generation: Option<Generation>,
+    buffering: Debounce,
     video_rect: Option<egui::Rect>,
 }
 
@@ -70,6 +72,7 @@ impl App {
             player: None,
             mock_source: None,
             player_generation: None,
+            buffering: Debounce::default(),
             video_rect: None,
         };
         app.dispatch(Input::Intent(Intent::Boot { has_token }), now);
@@ -149,6 +152,7 @@ impl App {
                             continue;
                         };
                         self.player_generation = Some(generation);
+                        self.buffering = Debounce::default();
                         let url = match (&self.mock_source, url.starts_with("mock://")) {
                             (Some(source), true) => source.clone(),
                             _ => url,
@@ -187,6 +191,9 @@ impl App {
             self.dispatch(Input::Backend(response), now);
         }
         self.poll_player(now);
+        if let Some(wait) = self.buffering.wait(now) {
+            ctx.request_repaint_after(wait);
+        }
         self.dispatch(Input::Tick, now);
         if let Some(deadline) = self.state.next_deadline() {
             ctx.request_repaint_after(deadline.saturating_duration_since(now));
@@ -202,11 +209,15 @@ impl App {
         while let Some(event) = self.player.as_ref().and_then(VideoPlayer::poll) {
             events.push(match event {
                 MpvEvent::FileLoaded => PlayerEvent::FileLoaded,
-                MpvEvent::Buffering(on) => PlayerEvent::Buffering(on),
+                MpvEvent::Buffering(on) => match self.buffering.set(on, now) {
+                    Some(on) => PlayerEvent::Buffering(on),
+                    None => continue,
+                },
                 MpvEvent::EndFile { error } => PlayerEvent::EndFile { error },
                 MpvEvent::Shutdown => continue,
             });
         }
+        events.extend(self.buffering.tick(now).map(PlayerEvent::Buffering));
         for event in events {
             self.dispatch(Input::Player { generation, event }, now);
         }

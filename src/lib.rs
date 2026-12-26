@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod backend;
+pub mod buffering;
 pub mod channels;
 pub mod cli;
 pub mod logging;
