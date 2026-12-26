@@ -10,7 +10,7 @@ use egui::{
 /// Corner radius of floating panels and dialogs.
 pub const PANEL_RADIUS: u8 = 12;
 /// Corner radius of buttons, list rows and inputs.
-pub const CONTROL_RADIUS: u8 = 8;
+pub const CONTROL_RADIUS: u8 = 4;
 /// Width of the sidebar.
 pub const SIDEBAR_WIDTH: f32 = 220.0;
 /// Inner margin of the sidebar.
@@ -30,12 +30,12 @@ pub const BORDER: Color32 = rgb(0x333333);
 pub const TEXT: Color32 = rgb(0xe8e8e8);
 pub const MUTED: Color32 = rgb(0xa3a3a3);
 /// The one accent: selection and the primary button.
-pub const ACCENT: Color32 = rgb(0x3b82f6);
-pub const ACCENT_HOVER: Color32 = rgb(0x5a97f7);
-/// Text on [`ACCENT`]; white would only reach 3.7:1.
+pub const ACCENT: Color32 = rgb(0xabd2fa);
+pub const ACCENT_HOVER: Color32 = rgb(0xc5e0fc);
+/// Text on [`ACCENT`], which is light: white would be unreadable.
 pub const ON_ACCENT: Color32 = rgb(0x0a0a0a);
 /// [`ACCENT`] at low opacity: selected rows.
-pub const ACCENT_TINT: Color32 = Color32::from_rgba_premultiplied(15, 33, 62, 64);
+pub const ACCENT_TINT: Color32 = Color32::from_rgba_premultiplied(24, 30, 35, 36);
 pub const ERROR: Color32 = rgb(0xf87171);
 pub const ONLINE: Color32 = rgb(0x22c55e);
 pub const OFFLINE: Color32 = rgb(0x6b6b6b);

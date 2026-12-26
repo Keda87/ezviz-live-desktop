@@ -228,7 +228,7 @@ fn live_pill(ui: &mut Ui, name: &str, buffering: bool) {
     });
 }
 
-/// The primary pill: play triangle or stop square plus its text.
+/// The primary button: play triangle or stop square plus its text.
 fn stream_button(ui: &mut Ui, running: bool, label: &str, enabled: bool) -> Response {
     let sense = if enabled {
         Sense::click()
@@ -243,7 +243,7 @@ fn stream_button(ui: &mut Ui, running: bool, label: &str, enabled: bool) -> Resp
         true => (theme::ACCENT, theme::ON_ACCENT),
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, rect.height() / 2.0, fill);
+    painter.rect_filled(rect, f32::from(theme::CONTROL_RADIUS), fill);
     let galley = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(16.0), color);
     let left = rect.center().x - (14.0 + 10.0 + galley.size().x) / 2.0;
     let icon = Rect::from_min_size(pos2(left, rect.center().y - 7.0), Vec2::splat(14.0));
