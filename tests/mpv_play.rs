@@ -144,3 +144,44 @@ fn interior_nul_in_a_url_is_rejected_before_reaching_libmpv() {
         Err(MpvError::InvalidString(_))
     ));
 }
+
+#[test]
+fn raw_h264_loads_with_untimed_properties_and_defaults_reset_after() {
+    let Some(lib) = library("raw_h264_loads_with_untimed_properties_and_defaults_reset_after")
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.h264");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=1:size=320x240:rate=25")
+        .args([
+            "-c:v",
+            "libx264",
+            "-bsf:v",
+            "h264_mp4toannexb",
+            "-f",
+            "h264",
+        ])
+        .arg(&clip)
+        .status();
+    if !made.is_ok_and(|status| status.success()) {
+        eprintln!("SKIPPED raw_h264: ffmpeg with libx264 is not available");
+        return;
+    }
+    let mpv = headless(&lib, &[("keep-open", "no")]);
+    mpv.load_url(clip.to_str().unwrap()).unwrap();
+    let events = collect_until(&mpv, is_end_file);
+    assert!(events.contains(&PlayerEvent::FileLoaded), "{events:?}");
+    assert!(
+        matches!(events.last(), Some(PlayerEvent::EndFile { error: None })),
+        "{events:?}"
+    );
+
+    // A PS/TS load afterwards resets the properties and plays normally.
+    mpv.load_url(SHORT_CLIP).unwrap();
+    let events = collect_until(&mpv, is_end_file);
+    assert!(events.contains(&PlayerEvent::FileLoaded), "{events:?}");
+    assert!(mpv.set_property("no-such-property", "x").is_err());
+}

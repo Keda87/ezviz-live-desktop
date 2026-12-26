@@ -39,7 +39,7 @@ impl VideoPlayer {
 
     pub fn load(&self, url: &str) -> Result<(), MpvError> {
         match &self.mpv {
-            Some(mpv) => mpv.load(url),
+            Some(mpv) => mpv.load_url(url),
             None => Err(MpvError::Api {
                 call: "loadfile".into(),
                 code: -1,

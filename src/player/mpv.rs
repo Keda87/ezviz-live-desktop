@@ -170,6 +170,30 @@ impl Mpv {
         })
     }
 
+    /// Sets a property at runtime (`mpv_set_property_string`).
+    pub fn set_property(&self, name: &str, value: &str) -> Result<(), MpvError> {
+        let (c_name, c_value) = (c_string(name)?, c_string(value)?);
+        // SAFETY: valid, initialised handle and NUL-terminated strings; mpv
+        // copies them.
+        let code = unsafe {
+            (self.lib.api().set_property_string)(
+                self.handle.as_ptr(),
+                c_name.as_ptr(),
+                c_value.as_ptr(),
+            )
+        };
+        check(&self.lib, &format!("set property {name}={value}"), code)
+    }
+
+    /// Sets the demuxer properties `url` needs (see [`url_properties`]), then
+    /// [`load`](Self::load)s it.
+    pub fn load_url(&self, url: &str) -> Result<(), MpvError> {
+        for (name, value) in url_properties(url) {
+            self.set_property(name, value)?;
+        }
+        self.load(url)
+    }
+
     /// Starts playing `url` (a URL or a local path), replacing the current file.
     pub fn load(&self, url: &str) -> Result<(), MpvError> {
         self.command(&["loadfile", url, "replace"])
@@ -304,6 +328,21 @@ fn buffering_event(event: &MpvEvent) -> Option<PlayerEvent> {
     Some(PlayerEvent::Buffering(flag != 0))
 }
 
+/// Properties to set before loading `url`. A raw Annex B stream (`.h264`,
+/// `.hevc`: no container, no timestamps) needs its format named and untimed
+/// playback; every other URL gets the defaults back, because the properties
+/// persist from the previous load.
+pub fn url_properties(url: &str) -> [(&'static str, &'static str); 2] {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let extension = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    let format = match extension.as_deref() {
+        Some("h264") => "h264",
+        Some("hevc") => "hevc",
+        _ => return [("untimed", "no"), ("demuxer-lavf-format", "")],
+    };
+    [("untimed", "yes"), ("demuxer-lavf-format", format)]
+}
+
 fn c_string(value: &str) -> Result<CString, MpvError> {
     CString::new(value).map_err(|_| MpvError::InvalidString(value.to_owned()))
 }
@@ -378,3 +417,6 @@ pub fn numeric_locale() -> Option<String> {
 pub fn numeric_locale() -> Option<String> {
     None
 }
+
+#[cfg(test)]
+mod tests;
