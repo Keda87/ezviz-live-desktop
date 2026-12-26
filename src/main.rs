@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ezviz_live::app::App;
-use ezviz_live::backend::Wake;
+use ezviz_live::backend::live::LiveBackend;
 use ezviz_live::backend::mock::{MockBackend, MockScript};
+use ezviz_live::backend::{Backend, Wake};
 use ezviz_live::cli::{self, CliError};
 use ezviz_live::logging;
 use ezviz_live::paths::Paths;
@@ -49,10 +50,11 @@ fn main() -> eframe::Result {
         "starting"
     );
 
-    // D0 only has the mock backend, so `--mock` is accepted and implied.
     // A screenshot run boots as if a token existed, to show the camera list.
     let has_token = paths.has_token() || cli.screenshot.is_some();
     let screenshot = cli.screenshot.clone();
+    let mock = cli.mock;
+    let token_file = paths.token_file.clone();
 
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
@@ -70,13 +72,17 @@ fn main() -> eframe::Result {
             theme::apply(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
             let wake: Wake = Arc::new(move || ctx.request_repaint());
-            let backend = MockBackend::new(MockScript::demo(), wake)?;
-            let mut app = App::new(Box::new(backend), has_token, Instant::now());
+            let backend: Box<dyn Backend> = if mock {
+                Box::new(MockBackend::new(MockScript::demo(), wake)?)
+            } else {
+                Box::new(LiveBackend::new(token_file, wake)?)
+            };
+            let mut app = App::new(backend, has_token, Instant::now());
             match ezviz_live::player::loader::load()
                 .map_err(|error| error.to_string())
                 .and_then(|lib| VideoPlayer::new(lib, cc).map_err(|error| error.to_string()))
             {
-                Ok(player) => app.set_player(player, Some(MOCK_SOURCE.to_owned())),
+                Ok(player) => app.set_player(player, mock.then(|| MOCK_SOURCE.to_owned())),
                 Err(error) => tracing::warn!(%error, "video disabled"),
             }
             if let Some(path) = screenshot {

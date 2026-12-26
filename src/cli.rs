@@ -8,7 +8,8 @@ pub const USAGE: &str = "\
 Usage: ezviz-live [OPTIONS]
 
 Options:
-  --mock               Use the scripted mock backend (the only backend in D0)
+  --mock               Use the scripted mock backend and a test-pattern video
+                       instead of the EZVIZ cloud
   --portable           Keep all data in ezviz-live-data/ next to the executable
   --token-file PATH    Read and write the token at PATH
   --screenshot PATH    Render a few frames, save a PNG to PATH and exit
