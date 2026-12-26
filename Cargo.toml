@@ -22,7 +22,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 png = "0.18.1"
 egui = { version = "0.38.1", default-features = false }
-ezvizapi = { path = "../ezvizapi-rs" }
+ezvizapi = { git = "ssh://git@github.com/Keda87/ezvizapi-rs.git", rev = "776d500d80b36d2f2b13d9a28c246be130c24c08" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

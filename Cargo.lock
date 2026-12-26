@@ -36,6 +36,7 @@ dependencies = [
  "cipher",
  "cpubits",
  "cpufeatures",
+ "zeroize",
 ]
 
 [[package]]
@@ -924,6 +925,7 @@ dependencies = [
 [[package]]
 name = "ezvizapi"
 version = "0.1.0"
+source = "git+ssh://git@github.com/Keda87/ezvizapi-rs.git?rev=776d500d80b36d2f2b13d9a28c246be130c24c08#776d500d80b36d2f2b13d9a28c246be130c24c08"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -939,6 +941,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]
