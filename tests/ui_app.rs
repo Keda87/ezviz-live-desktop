@@ -259,3 +259,19 @@ fn cancelling_the_startup_login_leaves_login_ulang_working() {
     harness.run();
     harness.get_by_label("Masuk ke EZVIZ");
 }
+
+#[test]
+fn cancelling_the_login_dialog_clears_the_typed_password() {
+    let mut harness = ready_harness();
+    harness.get_by_label("Login ulang").click();
+    harness.run();
+    let field = harness.get_by_role(Role::PasswordInput);
+    field.focus();
+    field.type_text("hunter2");
+    harness.run();
+    assert_eq!(harness.state().form().password, "hunter2");
+    assert!(!format!("{:?}", harness.state().form()).contains("hunter2"));
+    harness.get_by_label("Batal").click();
+    harness.run();
+    assert!(harness.state().form().password.is_empty());
+}

@@ -300,6 +300,8 @@ pub struct AppState {
     pub status: String,
     pub login_open: bool,
     pub notice: Option<Notice>,
+    /// Why video cannot play (libmpv missing); disables Start.
+    video_error: Option<String>,
     ptz_active: Option<ActivePtz>,
     /// True while the login dialog was opened from `Ready` via `Relogin`:
     /// cancelling it then restores `Ready` with the channel list untouched.
@@ -328,6 +330,7 @@ impl AppState {
             status: text::LOADING_DEVICES.to_owned(),
             login_open: false,
             notice: None,
+            video_error: None,
             ptz_active: None,
             resume_ready: false,
             next_generation: 2,
@@ -357,7 +360,14 @@ impl AppState {
 
     /// The button is enabled when a stream runs or a camera is selected.
     pub fn toggle_enabled(&self) -> bool {
-        self.stream_running() || self.selected_channel().is_some()
+        self.stream_running() || (self.selected_channel().is_some() && self.video_error.is_none())
+    }
+
+    /// Records that video cannot play and shows `reason` in the status line.
+    /// Login, the channel list and PTZ keep working; Start is disabled.
+    pub fn set_video_unavailable(&mut self, reason: &str) {
+        self.video_error = Some(reason.to_owned());
+        self.set_status(reason);
     }
 
     /// PTZ buttons work only with a session and a selected camera.
@@ -575,6 +585,10 @@ impl AppState {
         if self.session != Session::Ready {
             return;
         }
+        if let Some(reason) = self.video_error.clone() {
+            self.set_status(&reason);
+            return;
+        }
         let Some(channel) = self.selected_channel() else {
             return;
         };
@@ -635,11 +649,12 @@ impl AppState {
                     self.channels_gen = None;
                     self.flush_ptz(fx);
                     self.selected = if channels.is_empty() { None } else { Some(0) };
-                    self.set_status(if channels.is_empty() {
-                        text::NO_CAMERAS
-                    } else {
-                        text::READY
-                    });
+                    let status = match (&self.video_error, channels.is_empty()) {
+                        (_, true) => text::NO_CAMERAS.to_owned(),
+                        (Some(reason), false) => reason.clone(),
+                        (None, false) => text::READY.to_owned(),
+                    };
+                    self.set_status(&status);
                     self.channels = channels;
                 }
             }
@@ -665,7 +680,17 @@ impl AppState {
                     fx.push(Effect::PlayerLoad { generation, url });
                 }
             }
-            Event::StreamFailed(_) | Event::StreamEnded => {
+            Event::StreamFailed(message) => {
+                if current(self.stream_gen) {
+                    let status = if message.is_empty() {
+                        text::STREAM_STOPPED
+                    } else {
+                        &message
+                    };
+                    self.end_stream(Some(status), fx);
+                }
+            }
+            Event::StreamEnded => {
                 if current(self.stream_gen) {
                     self.end_stream(Some(text::STREAM_STOPPED), fx);
                 }

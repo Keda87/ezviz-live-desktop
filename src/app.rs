@@ -79,6 +79,14 @@ impl App {
         self.mock_source = mock_source;
     }
 
+    /// Records that video cannot play (e.g. libmpv is missing): Start is
+    /// disabled and `reason` is shown. Without this call and without a
+    /// player, `PlayerLoad` is answered with a stub `FileLoaded`, for
+    /// headless composition only.
+    pub fn set_video_unavailable(&mut self, reason: &str) {
+        self.state.set_video_unavailable(reason);
+    }
+
     /// Takes a screenshot once the channel list is visible, saves it to
     /// `path` and closes the window.
     pub fn screenshot_to(&mut self, path: PathBuf) {

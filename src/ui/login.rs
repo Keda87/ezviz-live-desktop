@@ -18,11 +18,22 @@ pub const EMAIL_HINT: &str = "nama@email.com";
 pub const MFA_LABEL: &str = "Kode MFA";
 
 /// Text typed into the dialog; lives in the app, not in the reducer.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct LoginForm {
     pub email: String,
     pub password: String,
     pub code: String,
+}
+
+// Manual: a derive would print the password and the MFA code.
+impl std::fmt::Debug for LoginForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginForm")
+            .field("email", &self.email)
+            .field("password", &"<redacted>")
+            .field("code", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +116,7 @@ pub fn show(ctx: &egui::Context, form: &mut LoginForm, step: Step<'_>) -> Vec<In
                     });
                 }
                 if cancel {
+                    form.password.clear();
                     intents.push(Intent::CloseLogin);
                 }
             }
@@ -132,6 +144,7 @@ pub fn show(ctx: &egui::Context, form: &mut LoginForm, step: Step<'_>) -> Vec<In
     });
     if modal.should_close() && intents.is_empty() {
         form.code.clear();
+        form.password.clear();
         intents.push(match step {
             Step::Mfa { .. } => Intent::CancelMfa,
             _ => Intent::CloseLogin,

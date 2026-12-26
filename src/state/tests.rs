@@ -511,7 +511,10 @@ fn stream_failed_while_starting_cleans_up_once() {
     let generation = rig.start_stream();
     let fx = rig.respond(generation, Event::StreamFailed("boom".into()));
     assert_eq!(rig.state.stream, Stream::Idle);
-    assert_eq!(rig.state.status, text::STREAM_STOPPED);
+    assert_eq!(
+        rig.state.status, "boom",
+        "the backend's text reaches the status"
+    );
     assert_eq!(fx.len(), 2);
     assert_eq!(fx[0], Effect::PlayerStop);
     assert_eq!(
@@ -947,4 +950,46 @@ fn a_failed_start_still_gets_exactly_one_stop_on_release() {
         "one STOP for both diagonal directions"
     );
     assert!(rig.intent(Intent::PtzRelease).is_empty());
+}
+
+#[test]
+fn an_empty_stream_failure_message_falls_back_to_the_generic_text() {
+    let mut rig = Rig::ready();
+    let generation = rig.start_stream();
+    rig.respond(generation, Event::StreamFailed(String::new()));
+    assert_eq!(rig.state.status, text::STREAM_STOPPED);
+}
+
+#[test]
+fn stream_ended_keeps_the_generic_text() {
+    let mut rig = Rig::ready();
+    let generation = rig.start_stream();
+    rig.player(generation, PlayerEvent::FileLoaded);
+    rig.respond(generation, Event::StreamEnded);
+    assert_eq!(rig.state.status, text::STREAM_STOPPED);
+}
+
+#[test]
+fn without_video_start_is_disabled_and_explains_why() {
+    let mut rig = Rig::ready();
+    rig.state.set_video_unavailable("libmpv tidak ditemukan");
+    assert!(!rig.state.toggle_enabled());
+    let fx = rig.intent(Intent::ToggleStream);
+    assert!(commands(&fx).is_empty());
+    assert_eq!(rig.state.stream, Stream::Idle);
+    assert_eq!(rig.state.status, "libmpv tidak ditemukan");
+    // PTZ keeps working.
+    assert!(rig.state.ptz_enabled());
+}
+
+#[test]
+fn the_video_reason_stays_in_the_status_after_the_channel_list_loads() {
+    let mut rig = Rig::ready();
+    rig.state.set_video_unavailable("libmpv tidak ditemukan");
+    rig.intent(Intent::Relogin);
+    let login = requests(&rig.intent(creds("a@b.c", "pw")))[0].generation;
+    let fx = rig.respond(login, Event::LoginOk);
+    let generation = requests(&fx)[0].generation;
+    rig.respond(generation, Event::Channels(sample_channels()));
+    assert_eq!(rig.state.status, "libmpv tidak ditemukan");
 }
