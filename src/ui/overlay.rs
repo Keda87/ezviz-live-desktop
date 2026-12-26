@@ -8,11 +8,11 @@ use egui::{
     Sense, Shape, Spinner, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
-use super::ptz::{self, PtzPad};
+use super::ptz::{self, Joystick};
 use super::theme;
 use crate::state::{AppState, Intent, SPEED_MAX, SPEED_MIN, Stream, text};
 
-pub const SPEED_LABEL: &str = "Kecepatan PTZ";
+pub const SPEED_LABEL: &str = "Kecepatan maks";
 pub const HIDE_SIDEBAR: &str = "Sembunyikan sidebar";
 pub const SHOW_SIDEBAR: &str = "Tampilkan sidebar";
 pub const LIVE: &str = "LIVE";
@@ -37,7 +37,7 @@ pub fn fade_opacity(idle: f64, playing: bool, held: bool, hovered: bool) -> f32 
 
 /// View state of the overlay; none of it belongs in the reducer.
 pub struct Overlay {
-    pub pad: PtzPad,
+    pub pad: Joystick,
     pub sidebar_visible: bool,
     last_activity: f64,
     /// Rectangles of the fading controls in the previous frame.
@@ -47,7 +47,7 @@ pub struct Overlay {
 impl Default for Overlay {
     fn default() -> Self {
         Self {
-            pad: PtzPad::default(),
+            pad: Joystick::default(),
             sidebar_visible: true,
             last_activity: 0.0,
             controls: Vec::new(),
@@ -101,7 +101,7 @@ impl Overlay {
             corner,
             opacity,
             |ui| {
-                intents.extend(self.pad.show(ui, state.ptz_enabled()));
+                intents.extend(self.pad.show(ui, state.ptz_enabled(), state.speed));
             },
         );
         let speed_corner = pos2(corner.x - ptz::DIAMETER - 8.0, corner.y);
@@ -156,7 +156,7 @@ impl Overlay {
         if active || !playing {
             self.last_activity = now;
         }
-        let held = self.pad.held().is_some();
+        let held = self.pad.held();
         let hovered = pointer.is_some_and(|p| self.controls.iter().any(|r| r.contains(p)))
             || Popup::is_any_open(ctx);
         let idle = now - self.last_activity;

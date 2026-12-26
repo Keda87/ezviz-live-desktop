@@ -13,7 +13,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use ezviz_live::app::App;
 use ezviz_live::backend::Wake;
 use ezviz_live::backend::mock::{MockBackend, MockScript};
-use ezviz_live::state::{Session, Stream};
+use ezviz_live::state::{Input, Intent, Session, Stream};
 use ezviz_live::ui::theme;
 
 fn app_harness(script: MockScript, has_token: bool, step_dt: f32) -> Harness<'static, App> {
@@ -148,22 +148,33 @@ fn double_clicking_a_row_toggles_the_stream() {
 }
 
 #[test]
-fn ptz_hold_and_release_outside_clears_the_held_state() {
+fn joystick_release_outside_stops_and_focus_loss_is_not_undone() {
     let mut harness = ready_harness();
-    let center = harness.get_by_label("PTZ atas").rect().center();
-    harness.event(Event::PointerMoved(center));
-    harness.step();
+    let center = harness.get_by_label("Joystick PTZ").rect().center();
+    let drag = |harness: &mut Harness<'_, App>, pos: Pos2| {
+        harness.event(Event::PointerMoved(pos));
+        harness.step();
+        harness.step();
+    };
+    let outside = Pos2::new(900.0, center.y);
+
+    drag(&mut harness, center);
     press(&harness, center, true);
     harness.step();
+    drag(&mut harness, outside);
     assert!(harness.state().state().ptz_held());
-    harness.event(Event::PointerMoved(Pos2::new(900.0, 400.0)));
+    press(&harness, outside, false);
     harness.step();
-    assert!(
-        harness.state().state().ptz_held(),
-        "still held outside the button"
-    );
-    press(&harness, Pos2::new(900.0, 400.0), false);
+    assert!(!harness.state().state().ptz_held());
+
+    drag(&mut harness, center);
+    press(&harness, center, true);
     harness.step();
+    drag(&mut harness, outside);
+    harness
+        .state_mut()
+        .dispatch(Input::Intent(Intent::FocusLost), Instant::now());
+    drag(&mut harness, center - vec2(0.0, 60.0));
     assert!(!harness.state().state().ptz_held());
 }
 
@@ -284,7 +295,7 @@ fn hiding_the_sidebar_keeps_the_controls_and_it_can_be_shown_again() {
     assert!(harness.query_by_label(GARASI).is_none());
     assert!(harness.query_by_label("Login ulang").is_none());
     harness.get_by_label("Start");
-    harness.get_by_label("PTZ atas");
+    harness.get_by_label("Joystick PTZ");
     harness.get_by_label("Tampilkan sidebar").click();
     harness.run();
     harness.get_by_label(GARASI);

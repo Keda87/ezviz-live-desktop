@@ -103,7 +103,13 @@ fn shutdown_sends_ptz_stop_then_stop_stream_then_drops_the_backend() {
     let (mut app, handles, _) = loaded_app();
     let now = Instant::now();
     app.dispatch(Input::Intent(Intent::ToggleStream), now);
-    app.dispatch(Input::Intent(Intent::PtzPress(PtzDirection::Left)), now);
+    app.dispatch(
+        Input::Intent(Intent::PtzDrive {
+            direction: PtzDirection::Left,
+            speed: 4,
+        }),
+        now,
+    );
     let before = handles.sent.borrow().len();
     assert!(!handles.dropped.get());
     app.shutdown(now);
@@ -131,7 +137,10 @@ fn shutdown_sends_ptz_stop_then_stop_stream_then_drops_the_backend() {
 fn focus_loss_while_a_ptz_button_is_held_sends_stop() {
     let (mut app, handles, ctx) = loaded_app();
     app.dispatch(
-        Input::Intent(Intent::PtzPress(PtzDirection::Up)),
+        Input::Intent(Intent::PtzDrive {
+            direction: PtzDirection::Up,
+            speed: 4,
+        }),
         Instant::now(),
     );
     let before = handles.sent.borrow().len();

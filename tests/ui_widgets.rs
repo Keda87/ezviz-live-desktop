@@ -7,7 +7,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use ezviz_live::state::{AppState, Channel, Intent, PtzDirection, Secret, Session, Stream};
 use ezviz_live::ui::login::{self, LoginForm, Step};
 use ezviz_live::ui::overlay::Overlay;
-use ezviz_live::ui::ptz::PtzPad;
+use ezviz_live::ui::ptz::Joystick;
 use ezviz_live::ui::sidebar::{self, SidebarView};
 use ezviz_live::ui::{theme, video};
 
@@ -23,24 +23,24 @@ fn press(harness: &Harness<'_, impl Sized>, pos: Pos2, pressed: bool) {
 // ------------------------------------------------------------------- PTZ
 
 struct PadProbe {
-    pad: PtzPad,
+    pad: Joystick,
     enabled: bool,
     intents: Vec<Intent>,
 }
 
 fn pad_harness(enabled: bool) -> Harness<'static, PadProbe> {
     let probe = PadProbe {
-        pad: PtzPad::default(),
+        pad: Joystick::default(),
         enabled,
         intents: Vec::new(),
     };
     let mut harness = Harness::builder()
-        .with_size(vec2(320.0, 200.0))
+        .with_size(vec2(320.0, 240.0))
         .build_ui_state(
             |ui, probe: &mut PadProbe| {
                 theme::apply(ui.ctx());
-                let intents = probe.pad.show(ui, probe.enabled);
-                probe.intents.extend(intents);
+                let intent = probe.pad.show(ui, probe.enabled, 4);
+                probe.intents.extend(intent);
             },
             probe,
         );
@@ -48,87 +48,86 @@ fn pad_harness(enabled: bool) -> Harness<'static, PadProbe> {
     harness
 }
 
-#[test]
-fn ptz_press_move_outside_release_yields_start_then_stop() {
-    let mut harness = pad_harness(true);
-    let rect = harness.get_by_label("PTZ atas").rect();
-    let inside = rect.center();
-    let outside = Pos2::new(310.0, 190.0);
-    assert!(!rect.contains(outside));
+fn move_to(harness: &mut Harness<'_, PadProbe>, pos: Pos2) {
+    harness.event(Event::PointerMoved(pos));
+    harness.step();
+    harness.step();
+}
 
-    harness.event(Event::PointerMoved(inside));
+fn grab(harness: &mut Harness<'_, PadProbe>) -> Pos2 {
+    let center = harness.get_by_label("Joystick PTZ").rect().center();
+    move_to(harness, center);
+    press(harness, center, true);
     harness.step();
-    press(&harness, inside, true);
-    harness.step();
+    center
+}
+
+fn drive(direction: PtzDirection) -> Intent {
+    Intent::PtzDrive {
+        direction,
+        speed: 4,
+    }
+}
+
+#[test]
+fn drag_starts_changes_sector_and_release_outside_stops() {
+    let mut harness = pad_harness(true);
+    let center = grab(&mut harness);
+    assert!(
+        harness.state().intents.is_empty(),
+        "centre is the dead zone"
+    );
+
+    move_to(&mut harness, center - vec2(0.0, 60.0));
+    assert_eq!(harness.state().intents, vec![drive(PtzDirection::Up)]);
+    move_to(&mut harness, center + vec2(60.0, 0.0));
     assert_eq!(
         harness.state().intents,
-        vec![Intent::PtzPress(PtzDirection::Up)]
+        vec![drive(PtzDirection::Up), drive(PtzDirection::Right)]
     );
 
-    // The pointer leaves the button while still pressed: still held, no STOP.
-    harness.event(Event::PointerMoved(outside));
-    harness.step();
-    harness.step();
-    assert_eq!(
-        harness.state().intents.len(),
-        1,
-        "no event while the button stays held"
-    );
-    assert_eq!(harness.state().pad.held(), Some(PtzDirection::Up));
-
+    let outside = Pos2::new(310.0, center.y);
+    move_to(&mut harness, outside);
+    assert!(harness.state().pad.held());
     press(&harness, outside, false);
     harness.step();
-    assert_eq!(
-        harness.state().intents,
-        vec![Intent::PtzPress(PtzDirection::Up), Intent::PtzRelease]
-    );
-    assert_eq!(harness.state().pad.held(), None);
+    assert_eq!(harness.state().intents.len(), 3);
+    assert_eq!(harness.state().intents[2], Intent::PtzRelease);
+    assert!(!harness.state().pad.held());
 }
 
 #[test]
-fn ptz_release_inside_the_button_also_stops() {
+fn returning_to_the_dead_zone_stops_while_still_held() {
     let mut harness = pad_harness(true);
-    let center = harness.get_by_label("PTZ bawah kanan").rect().center();
-    harness.event(Event::PointerMoved(center));
-    harness.step();
-    press(&harness, center, true);
-    harness.step();
-    press(&harness, center, false);
-    harness.step();
+    let center = grab(&mut harness);
+    move_to(&mut harness, center - vec2(60.0, 0.0));
+    move_to(&mut harness, center);
     assert_eq!(
         harness.state().intents,
-        vec![
-            Intent::PtzPress(PtzDirection::DownRight),
-            Intent::PtzRelease
-        ]
+        vec![drive(PtzDirection::Left), Intent::PtzRelease]
     );
+    assert!(harness.state().pad.held());
 }
 
 #[test]
-fn a_disabled_pad_never_presses_and_disabling_releases() {
+fn a_disabled_joystick_never_moves_and_disabling_releases() {
     let mut harness = pad_harness(false);
-    let center = harness.get_by_label("PTZ kiri").rect().center();
-    harness.event(Event::PointerMoved(center));
-    harness.step();
-    press(&harness, center, true);
-    harness.step();
+    let center = grab(&mut harness);
+    move_to(&mut harness, center - vec2(0.0, 60.0));
     press(&harness, center, false);
     harness.step();
     assert!(harness.state().intents.is_empty());
 
-    // Enabled, press and hold; then the pad is disabled (selection lost).
     harness.state_mut().enabled = true;
     harness.step();
-    harness.event(Event::PointerMoved(center));
-    harness.step();
-    press(&harness, center, true);
-    harness.step();
+    let center = grab(&mut harness);
+    move_to(&mut harness, center + vec2(0.0, 60.0));
     harness.state_mut().enabled = false;
     harness.step();
     harness.step();
     assert_eq!(
         harness.state().intents,
-        vec![Intent::PtzPress(PtzDirection::Left), Intent::PtzRelease]
+        vec![drive(PtzDirection::Down), Intent::PtzRelease]
     );
 }
 
@@ -313,7 +312,7 @@ fn floating_controls_do_not_overlap_at_the_minimum_window_size() {
     let harness = overlay_harness();
     let start = harness.get_by_label("Start").rect();
     let speed = harness.get_by_role(Role::ComboBox).rect();
-    let pad = harness.get_by_label("PTZ bawah kiri").rect();
+    let pad = harness.get_by_label("Joystick PTZ").rect();
     assert!(!start.intersects(speed), "{start:?} {speed:?}");
     assert!(!speed.intersects(pad), "{speed:?} {pad:?}");
 }

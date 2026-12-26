@@ -231,7 +231,11 @@ pub enum Intent {
     SetSpeed(u8),
     /// Start/Stop button or double-click on a row.
     ToggleStream,
-    PtzPress(PtzDirection),
+    /// The joystick asks for motion; replaces any motion already running.
+    PtzDrive {
+        direction: PtzDirection,
+        speed: u8,
+    },
     PtzRelease,
     FocusLost,
     /// The window is closing.
@@ -296,6 +300,7 @@ pub struct AppState {
     pub stream: Stream,
     pub channels: Vec<Channel>,
     pub selected: Option<usize>,
+    /// Highest PTZ speed the joystick reaches.
     pub speed: u8,
     pub status: String,
     pub login_open: bool,
@@ -545,7 +550,8 @@ impl AppState {
                     self.start_stream(now, fx);
                 }
             }
-            Intent::PtzPress(direction) => {
+            Intent::PtzDrive { direction, speed } => {
+                let speed = speed.clamp(SPEED_MIN, SPEED_MAX);
                 if self.session != Session::Ready {
                     return;
                 }
@@ -561,14 +567,14 @@ impl AppState {
                         channel: number,
                         commands: direction.commands(),
                         action: PtzAction::Start,
-                        speed: self.speed,
+                        speed,
                     },
                 }));
                 self.ptz_active = Some(ActivePtz {
                     serial,
                     channel: number,
                     direction,
-                    speed: self.speed,
+                    speed,
                 });
             }
             Intent::PtzRelease | Intent::FocusLost => self.flush_ptz(fx),

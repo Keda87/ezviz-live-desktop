@@ -747,7 +747,10 @@ fn speed_is_clamped_to_the_pad_range() {
 fn ptz_press_and_release_emit_matching_start_and_stop() {
     let mut rig = Rig::ready();
     rig.intent(Intent::SetSpeed(7));
-    let fx = rig.intent(Intent::PtzPress(PtzDirection::UpLeft));
+    let fx = rig.intent(Intent::PtzDrive {
+        direction: PtzDirection::UpLeft,
+        speed: 7,
+    });
     assert_eq!(
         commands(&fx),
         vec![&Command::Ptz {
@@ -774,7 +777,10 @@ fn ptz_press_and_release_emit_matching_start_and_stop() {
 fn ptz_release_without_press_and_double_release_emit_nothing() {
     let mut rig = Rig::ready();
     assert!(rig.intent(Intent::PtzRelease).is_empty());
-    rig.intent(Intent::PtzPress(PtzDirection::Down));
+    rig.intent(Intent::PtzDrive {
+        direction: PtzDirection::Down,
+        speed: 4,
+    });
     assert_eq!(rig.intent(Intent::PtzRelease).len(), 1);
     assert!(rig.intent(Intent::PtzRelease).is_empty());
 }
@@ -783,10 +789,22 @@ fn ptz_release_without_press_and_double_release_emit_nothing() {
 fn ptz_press_without_session_or_selection_is_ignored() {
     let mut rig = Rig::new();
     rig.intent(Intent::Boot { has_token: false });
-    assert!(rig.intent(Intent::PtzPress(PtzDirection::Up)).is_empty());
+    assert!(
+        rig.intent(Intent::PtzDrive {
+            direction: PtzDirection::Up,
+            speed: 4,
+        })
+        .is_empty()
+    );
     let mut rig = Rig::new();
     rig.intent(Intent::Boot { has_token: true });
-    assert!(rig.intent(Intent::PtzPress(PtzDirection::Up)).is_empty());
+    assert!(
+        rig.intent(Intent::PtzDrive {
+            direction: PtzDirection::Up,
+            speed: 4,
+        })
+        .is_empty()
+    );
     assert!(!rig.state.ptz_enabled());
 }
 
@@ -816,7 +834,10 @@ fn every_direction_maps_to_the_python_command_order() {
 fn assert_cause_stops_ptz(cause: fn(&mut Rig), name: &str) {
     let mut rig = Rig::ready();
     rig.start_stream();
-    rig.intent(Intent::PtzPress(PtzDirection::Right));
+    rig.intent(Intent::PtzDrive {
+        direction: PtzDirection::Right,
+        speed: 4,
+    });
     let before = rig.log.len();
     cause(&mut rig);
     let stops = ptz_actions(&rig.log[before..])
@@ -857,7 +878,10 @@ fn ptz_stop_is_emitted_on_every_safety_trigger() {
 fn ptz_stop_precedes_stream_stop_when_both_are_owed() {
     let mut rig = Rig::ready();
     rig.start_stream();
-    rig.intent(Intent::PtzPress(PtzDirection::Up));
+    rig.intent(Intent::PtzDrive {
+        direction: PtzDirection::Up,
+        speed: 4,
+    });
     let fx = rig.intent(Intent::ToggleStream);
     let kinds: Vec<&str> = commands(&fx)
         .into_iter()
@@ -873,7 +897,10 @@ fn ptz_stop_precedes_stream_stop_when_both_are_owed() {
 #[test]
 fn selecting_the_same_row_is_not_a_camera_change() {
     let mut rig = Rig::ready();
-    rig.intent(Intent::PtzPress(PtzDirection::Up));
+    rig.intent(Intent::PtzDrive {
+        direction: PtzDirection::Up,
+        speed: 4,
+    });
     // Selecting the already selected row is not a camera change.
     assert!(rig.intent(Intent::SelectChannel(0)).is_empty());
     assert!(rig.state.ptz_held());
@@ -885,8 +912,14 @@ fn selecting_the_same_row_is_not_a_camera_change() {
 #[test]
 fn a_second_press_without_release_stops_the_first() {
     let mut rig = Rig::ready();
-    rig.intent(Intent::PtzPress(PtzDirection::Up));
-    let fx = rig.intent(Intent::PtzPress(PtzDirection::Left));
+    rig.intent(Intent::PtzDrive {
+        direction: PtzDirection::Up,
+        speed: 4,
+    });
+    let fx = rig.intent(Intent::PtzDrive {
+        direction: PtzDirection::Left,
+        speed: 4,
+    });
     let actions = ptz_actions(&fx);
     assert_eq!(actions.len(), 2);
     assert_eq!(actions[0], (PtzAction::Stop, &[PtzCommand::Up][..]));
@@ -896,7 +929,10 @@ fn a_second_press_without_release_stops_the_first() {
 #[test]
 fn ptz_failure_sets_status_and_stale_failures_are_ignored() {
     let mut rig = Rig::ready();
-    let fx = rig.intent(Intent::PtzPress(PtzDirection::Up));
+    let fx = rig.intent(Intent::PtzDrive {
+        direction: PtzDirection::Up,
+        speed: 4,
+    });
     let generation = requests(&fx)[0].generation;
     rig.respond(generation, Event::PtzFailed("UP START: gagal".into()));
     assert_eq!(rig.state.status, "PTZ gagal: UP START: gagal");
@@ -939,7 +975,10 @@ fn debug_output_never_contains_secrets() {
 #[test]
 fn a_failed_start_still_gets_exactly_one_stop_on_release() {
     let mut rig = Rig::ready();
-    let fx = rig.intent(Intent::PtzPress(PtzDirection::UpLeft));
+    let fx = rig.intent(Intent::PtzDrive {
+        direction: PtzDirection::UpLeft,
+        speed: 4,
+    });
     let generation = requests(&fx)[0].generation;
     rig.respond(generation, Event::PtzFailed("UP START: gagal".into()));
     assert!(rig.state.ptz_held(), "the camera may still be moving");

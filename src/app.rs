@@ -116,7 +116,14 @@ impl App {
         let mut queue = VecDeque::from([input]);
         while let Some(input) = queue.pop_front() {
             let was_running = self.state.stream_running();
+            let was_held = self.state.ptz_held();
+            let released = matches!(input, Input::Intent(Intent::PtzRelease));
+            let focus_lost = matches!(input, Input::Intent(Intent::FocusLost));
             let effects = reduce(&mut self.state, input, now);
+            // A STOP the joystick did not ask for must not be undone by it.
+            if focus_lost || (was_held && !released && !self.state.ptz_held()) {
+                self.overlay.pad.cancel();
+            }
             if !was_running
                 && self.state.stream_running()
                 && let Some(channel) = self.state.selected_channel()
