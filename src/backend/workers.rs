@@ -78,6 +78,13 @@ fn ptz_stop_target(request: &Request) -> Option<(&str, u8)> {
     }
 }
 
+fn is_stream_command(request: &Request) -> bool {
+    matches!(
+        request.command,
+        Command::StartStream { .. } | Command::StopStream
+    )
+}
+
 #[derive(Debug)]
 struct QueueState {
     items: VecDeque<Request>,
@@ -119,6 +126,10 @@ pub struct RequestQueue {
     state: Mutex<QueueState>,
     ready: Condvar,
     capacity: usize,
+    /// Each stream Start/Stop replaces the queued ones: only the latest
+    /// desired state matters, so a stop is never rejected and the worker
+    /// cannot end on a Start whose Stop was dropped.
+    latest_stream_wins: bool,
 }
 
 impl RequestQueue {
@@ -130,6 +141,16 @@ impl RequestQueue {
             }),
             ready: Condvar::new(),
             capacity,
+            latest_stream_wins: false,
+        }
+    }
+
+    /// A queue for stream control: pushing a `StartStream` or `StopStream`
+    /// removes the queued ones.
+    pub fn latest_stream_wins(capacity: usize) -> Self {
+        Self {
+            latest_stream_wins: true,
+            ..Self::new(capacity)
         }
     }
 
@@ -140,6 +161,9 @@ impl RequestQueue {
         let mut state = lock(&self.state);
         if state.closed {
             return false;
+        }
+        if self.latest_stream_wins && is_stream_command(&request) {
+            state.items.retain(|queued| !is_stream_command(queued));
         }
         if is_ptz_start(&request) && state.items.back() == Some(&request) {
             return true;

@@ -137,6 +137,7 @@ fn logged_in(session: &str) -> Value {
 fn page() -> Value {
     json!({
         "meta": {"code": 200},
+        "page": {"hasNext": false},
         "VTM": {"r1": {}},
         "STATUS": {"AA1111111": {"isEncrypt": 1}},
         "resourceInfos": [{"resourceId": "r1", "deviceSerial": "AA1111111", "localIndex": 1}],
@@ -789,8 +790,13 @@ fn drop_stops_a_running_stream() {
 }
 
 #[test]
-fn drop_joins_both_workers_even_with_requests_queued() {
-    let mut rig = Rig::new(LiveConfig::default());
+fn drop_joins_the_workers_even_with_requests_queued() {
+    // A closed loopback port: logins fail at once and nothing leaves the host.
+    let mut rig = Rig::new(LiveConfig {
+        api_url: Some("127.0.0.1:1".into()),
+        plain_http: true,
+        feature_code: Some("f".repeat(32)),
+    });
     for n in 0..20 {
         rig.send(n, Command::LoadChannels);
         rig.send(n, login("x"));
@@ -1015,4 +1021,40 @@ fn a_stale_slot_never_overwrites_a_newer_token() {
     );
     assert!(b.client.is_none(), "stale client dropped");
     assert!(!dir.path().join("token.json").exists());
+}
+
+#[test]
+fn drop_abandons_a_worker_stuck_in_a_blocking_call_after_the_grace_period() {
+    let (_release, hold) = std::sync::mpsc::channel::<()>();
+    let mut s = Streams::with(LiveConfig::default(), Some(hold)); // blocks 10 s
+    s.start(1);
+    thread::sleep(Duration::from_millis(100)); // the starter is blocking now
+    let started = Instant::now();
+    drop(s);
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(1500),
+        "waited the grace: {took:?}"
+    );
+    assert!(took < Duration::from_secs(4), "bounded: {took:?}");
+}
+
+#[test]
+fn a_saturated_stream_queue_still_ends_with_the_stop_and_no_server() {
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let mut s = Streams::with(LiveConfig::default(), Some(hold));
+    s.start(1);
+    thread::sleep(Duration::from_millis(100)); // the first start blocks
+    for n in 2..=60 {
+        s.start(n);
+        s.rig.send(n, Command::StopStream);
+    }
+    release.send(()).unwrap();
+    // The blocked start finishes, is stale, and its server is dropped; the
+    // trailing StopStream leaves nothing running and nothing is announced.
+    eventually("the worker to settle", || {
+        lock(&s.started).len() == 1 && s.alive.load(Ordering::Acquire) == 0
+    });
+    thread::sleep(Duration::from_millis(150));
+    assert!(s.rig.backend.poll().is_empty());
 }

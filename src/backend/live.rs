@@ -10,10 +10,10 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ezvizapi::{
     EzvizClient, LoginResult, StreamOptions, StreamServer, StreamStatus, Token, load_token,
@@ -32,6 +32,8 @@ const NOT_LOGGED_IN: &str = "Belum login";
 const KEY_NEEDS_CODE: &str = "Kamera butuh kode verifikasi (belum didukung di aplikasi)";
 const DEVICE_UNREACHABLE: &str = "Kamera tidak terjangkau";
 const KEY_FAILED: &str = "Gagal mengambil kunci enkripsi kamera";
+/// How long `Drop` waits for a worker stuck in a blocking call.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const STREAM_QUEUE: usize = 16;
 /// How often a running stream is checked for its end.
 const STREAM_POLL: Duration = Duration::from_millis(100);
@@ -524,6 +526,46 @@ fn real_starter() -> Starter {
     })
 }
 
+/// A worker thread that reports its end, so `Drop` can wait with a deadline.
+struct Worker {
+    name: &'static str,
+    handle: JoinHandle<()>,
+    /// Disconnects when the thread ends (also by panic).
+    ended: Receiver<()>,
+}
+
+impl Worker {
+    fn spawn(name: &'static str, run: impl FnOnce() + Send + 'static) -> io::Result<Self> {
+        let (guard, ended) = sync_channel::<()>(0);
+        let handle = thread::Builder::new().name(name.into()).spawn(move || {
+            let _guard = guard;
+            run();
+        })?;
+        Ok(Self {
+            name,
+            handle,
+            ended,
+        })
+    }
+
+    fn join_until(self, deadline: Instant) {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match self.ended.recv_timeout(wait) {
+            Err(RecvTimeoutError::Timeout) => {
+                tracing::warn!(
+                    worker = self.name,
+                    "worker still busy at shutdown; abandoned"
+                );
+            }
+            _ => {
+                if self.handle.join().is_err() {
+                    tracing::error!(worker = self.name, "live worker thread panicked");
+                }
+            }
+        }
+    }
+}
+
 pub struct LiveBackend {
     login_queue: Arc<RequestQueue>,
     request_queue: Arc<RequestQueue>,
@@ -531,7 +573,7 @@ pub struct LiveBackend {
     events: Receiver<Response>,
     cancel: Arc<CancelToken>,
     cancelled: Arc<AtomicU64>,
-    workers: Vec<JoinHandle<()>>,
+    workers: Vec<Worker>,
 }
 
 impl LiveBackend {
@@ -562,7 +604,7 @@ impl LiveBackend {
         let session = Arc::new(Mutex::new(Session { token, rev: 0 }));
         let login_queue = Arc::new(RequestQueue::new(LOGIN_QUEUE));
         let request_queue = Arc::new(RequestQueue::new(REQUEST_QUEUE));
-        let stream_queue = Arc::new(RequestQueue::new(STREAM_QUEUE));
+        let stream_queue = Arc::new(RequestQueue::latest_stream_wins(STREAM_QUEUE));
         let (events_tx, events) = sync_channel(EVENT_QUEUE);
         let cancel = CancelToken::new();
         let cancelled = Arc::new(AtomicU64::new(u64::MAX));
@@ -603,21 +645,15 @@ impl LiveBackend {
             workers: Vec::new(),
         };
         // On a spawn error `backend` drops here and joins what started.
-        backend.workers.push(
-            thread::Builder::new()
-                .name("live-login".into())
-                .spawn(move || login.run())?,
-        );
-        backend.workers.push(
-            thread::Builder::new()
-                .name("live-requests".into())
-                .spawn(move || request.run())?,
-        );
-        backend.workers.push(
-            thread::Builder::new()
-                .name("live-stream".into())
-                .spawn(move || stream.run())?,
-        );
+        backend
+            .workers
+            .push(Worker::spawn("live-login", move || login.run())?);
+        backend
+            .workers
+            .push(Worker::spawn("live-requests", move || request.run())?);
+        backend
+            .workers
+            .push(Worker::spawn("live-stream", move || stream.run())?);
         Ok(backend)
     }
 }
@@ -650,10 +686,12 @@ impl Drop for LiveBackend {
         self.login_queue.close();
         self.request_queue.close();
         self.stream_queue.close();
-        for handle in self.workers.drain(..) {
-            if handle.join().is_err() {
-                tracing::error!("live worker thread panicked");
-            }
+        // R1: blocking HTTP cannot be interrupted, so a worker that has not
+        // finished after SHUTDOWN_GRACE is abandoned instead of freezing the
+        // window close. It ends on its own once its call returns.
+        let deadline = Instant::now() + SHUTDOWN_GRACE;
+        for worker in self.workers.drain(..) {
+            worker.join_until(deadline);
         }
     }
 }

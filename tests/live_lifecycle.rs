@@ -53,10 +53,11 @@ fn create_use_drop_cycles_leave_no_threads_or_fds_behind() {
                 decrypt: false,
             },
         );
+        // The queued Start is superseded by the Stop: no stream event.
         send(&mut backend, Command::StopStream);
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut got = 0;
-        while got < 3 {
+        while got < 2 {
             assert!(Instant::now() < deadline, "no answers");
             for response in backend.poll() {
                 assert!(matches!(

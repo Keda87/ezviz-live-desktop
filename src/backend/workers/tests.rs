@@ -131,3 +131,28 @@ fn full_queue_rejects_a_ptz_start_when_nothing_is_evictable() {
     assert!(!queue.push(request(2, ptz("AA1111111", PtzAction::Start))));
     assert_eq!(queue.len(), 1);
 }
+
+#[test]
+fn latest_stream_command_replaces_queued_ones_and_a_stop_is_never_rejected() {
+    let start = |n| {
+        request(
+            n,
+            Command::StartStream {
+                serial: "AA1111111".into(),
+                channel: 1,
+                decrypt: false,
+            },
+        )
+    };
+    let queue = RequestQueue::latest_stream_wins(2);
+    for n in 1..=50 {
+        assert!(queue.push(start(n)));
+        assert!(queue.push(request(n, Command::StopStream)));
+    }
+    assert_eq!(queue.len(), 1, "only the latest command is kept");
+    assert_eq!(queue.pop(), Some(request(50, Command::StopStream)));
+    // The worker can never end on an unpaired Start whose Stop was lost.
+    assert!(queue.push(start(51)));
+    assert!(queue.push(request(51, Command::StopStream)));
+    assert_eq!(queue.pop(), Some(request(51, Command::StopStream)));
+}
