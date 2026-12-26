@@ -37,7 +37,7 @@ pub const ON_ACCENT: Color32 = rgb(0x0a0a0a);
 /// [`ACCENT`] at low opacity: selected rows.
 pub const ACCENT_TINT: Color32 = Color32::from_rgba_premultiplied(24, 30, 35, 36);
 pub const ERROR: Color32 = rgb(0xf87171);
-pub const ONLINE: Color32 = rgb(0x22c55e);
+pub const ONLINE: Color32 = rgb(0x64b37c);
 pub const OFFLINE: Color32 = rgb(0x6b6b6b);
 pub const LIVE: Color32 = rgb(0xef4444);
 pub const BUTTON_FILL: Color32 = rgb(0x2a2a2a);
