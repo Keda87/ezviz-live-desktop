@@ -542,20 +542,29 @@ struct Streams {
     /// keeping a server alive.
     started: Arc<Mutex<Vec<Arc<Mutex<StreamStatus>>>>>,
     /// `Err` makes the next start fail with that message.
-    fail_with: Arc<Mutex<Option<String>>>,
+    fail_with: Arc<Mutex<Option<StartError>>>,
+    /// `decrypt` flag of every start request.
+    decrypts: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Streams {
     fn new() -> Self {
         let alive = Arc::new(AtomicUsize::new(0));
         let started: Arc<Mutex<Vec<Arc<Mutex<StreamStatus>>>>> = Arc::default();
-        let fail_with: Arc<Mutex<Option<String>>> = Arc::default();
+        let fail_with: Arc<Mutex<Option<StartError>>> = Arc::default();
+        let decrypts: Arc<Mutex<Vec<bool>>> = Arc::default();
         let starter: Starter = Box::new({
-            let (alive, started, fail_with) = (alive.clone(), started.clone(), fail_with.clone());
-            move |_serial, _channel| {
+            let (alive, started, fail_with, decrypts) = (
+                alive.clone(),
+                started.clone(),
+                fail_with.clone(),
+                decrypts.clone(),
+            );
+            move |_serial, _channel, decrypt| {
+                lock(&decrypts).push(decrypt);
                 assert_eq!(alive.load(Ordering::Acquire), 0, "sessions overlap");
-                if let Some(message) = lock(&fail_with).take() {
-                    return Err(message);
+                if let Some(error) = lock(&fail_with).take() {
+                    return Err(error);
                 }
                 alive.fetch_add(1, Ordering::AcqRel);
                 let status = Arc::new(Mutex::new(StreamStatus::Connecting));
@@ -579,6 +588,7 @@ impl Streams {
             alive,
             started,
             fail_with,
+            decrypts,
         }
     }
 
@@ -625,7 +635,7 @@ fn stream_ready_carries_the_url_and_generation() {
 #[test]
 fn start_failure_is_reported_as_stream_failed() {
     let mut s = Streams::new();
-    *lock(&s.fail_with) = Some("device is not reachable".into());
+    *lock(&s.fail_with) = Some(StartError::Message("device is not reachable".into()));
     s.start(2);
     assert_eq!(
         s.rig.collect(1),
@@ -638,21 +648,57 @@ fn start_failure_is_reported_as_stream_failed() {
 }
 
 #[test]
-fn decrypt_is_refused_without_starting_a_server() {
+fn decrypt_is_forwarded_to_the_starter() {
     let mut s = Streams::new();
-    s.rig.send(
-        3,
-        Command::StartStream {
-            serial: "AA1111111".into(),
-            channel: 1,
-            decrypt: true,
-        },
-    );
-    assert_eq!(
-        s.rig.collect(1),
-        vec![reply(3, Event::StreamFailed(ENCRYPTED_UNSUPPORTED.into()))]
-    );
-    assert!(lock(&s.started).is_empty());
+    for (n, decrypt) in [(1, true), (2, false)] {
+        s.rig.send(
+            n,
+            Command::StartStream {
+                serial: "AA1111111".into(),
+                channel: 1,
+                decrypt,
+            },
+        );
+        assert_eq!(s.rig.collect(1), vec![ready(n)]);
+    }
+    assert_eq!(*lock(&s.decrypts), [true, false]);
+}
+
+#[test]
+fn key_errors_map_to_indonesian_texts_without_secrets() {
+    use ezvizapi::Error;
+    let api = |message| Error::Api {
+        code: Some(0),
+        message,
+    };
+    let cases = [
+        (Error::MfaRequired, true, KEY_NEEDS_CODE),
+        (Error::DeviceUnreachable, true, DEVICE_UNREACHABLE),
+        (api("could not get camera encryption key"), true, KEY_FAILED),
+        (api("camera key missing from response"), true, KEY_FAILED),
+        // Without decrypt an API error keeps ezvizapi's own text.
+        (
+            api("could not get the camera encryption key"),
+            false,
+            "EZVIZ API error: could not get the camera encryption key (code 0)",
+        ),
+    ];
+    for (error, decrypt, expected) in cases {
+        let mut s = Streams::new();
+        *lock(&s.fail_with) = Some(StartError::Api(error));
+        s.rig.send(
+            1,
+            Command::StartStream {
+                serial: "AA1111111".into(),
+                channel: 1,
+                decrypt,
+            },
+        );
+        assert_eq!(
+            s.rig.collect(1),
+            vec![reply(1, Event::StreamFailed(expected.into()))]
+        );
+    }
 }
 
 #[test]

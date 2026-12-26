@@ -29,7 +29,9 @@ const LOGIN_QUEUE: usize = 8;
 const REQUEST_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 256;
 const NOT_LOGGED_IN: &str = "Belum login";
-const ENCRYPTED_UNSUPPORTED: &str = "Kamera terenkripsi belum didukung";
+const KEY_NEEDS_CODE: &str = "Kamera butuh kode verifikasi (belum didukung di aplikasi)";
+const DEVICE_UNREACHABLE: &str = "Kamera tidak terjangkau";
+const KEY_FAILED: &str = "Gagal mengambil kunci enkripsi kamera";
 const STREAM_QUEUE: usize = 16;
 /// How often a running stream is checked for its end.
 const STREAM_POLL: Duration = Duration::from_millis(100);
@@ -332,7 +334,31 @@ impl StreamHandle for StreamServer {
 }
 
 /// Starts a stream for `(serial, channel)`; blocking (HTTP).
-type Starter = Box<dyn FnMut(&str, u8) -> Result<Arc<dyn StreamHandle>, String> + Send>;
+type Starter = Box<dyn FnMut(&str, u8, bool) -> Result<Arc<dyn StreamHandle>, StartError> + Send>;
+
+enum StartError {
+    /// Ready-made, secret-free text.
+    Message(String),
+    Api(ezvizapi::Error),
+}
+
+impl StartError {
+    /// UI text. Camera key problems get fixed Indonesian texts; other API
+    /// errors keep ezvizapi's text, which never carries secrets.
+    fn message(&self, decrypt: bool) -> String {
+        match self {
+            StartError::Message(message) => message.clone(),
+            StartError::Api(ezvizapi::Error::MfaRequired) => KEY_NEEDS_CODE.into(),
+            StartError::Api(ezvizapi::Error::DeviceUnreachable) => DEVICE_UNREACHABLE.into(),
+            StartError::Api(ezvizapi::Error::Api { message, .. })
+                if decrypt && message.contains("key") =>
+            {
+                KEY_FAILED.into()
+            }
+            StartError::Api(error) => error.to_string(),
+        }
+    }
+}
 
 /// One running stream: the server plus the thread that reports its end.
 /// Dropping it cancels and joins the poller, then stops and joins the server
@@ -428,14 +454,7 @@ impl StreamWorker {
             } => {
                 // R4: the previous session is joined before the next starts.
                 self.session = None;
-                if decrypt {
-                    self.emitter.emit(
-                        generation,
-                        Event::StreamFailed(ENCRYPTED_UNSUPPORTED.into()),
-                    );
-                    return;
-                }
-                match (self.start)(&serial, channel) {
+                match (self.start)(&serial, channel, decrypt) {
                     // A newer Start/Stop is already queued: this one is stale.
                     Ok(_) if !self.queue.is_empty() || self.emitter.cancel.is_cancelled() => {}
                     Ok(server) => {
@@ -452,7 +471,8 @@ impl StreamWorker {
                         }
                     }
                     Err(message) => {
-                        self.emitter.emit(generation, Event::StreamFailed(message));
+                        self.emitter
+                            .emit(generation, Event::StreamFailed(message.message(decrypt)));
                     }
                 }
             }
@@ -463,13 +483,16 @@ impl StreamWorker {
 
 /// The production starter: `start_stream` on the shared client.
 fn real_starter(slot: Arc<Mutex<ClientSlot>>) -> Starter {
-    Box::new(move |serial, channel| {
+    Box::new(move |serial, channel, decrypt| {
         let mut slot = lock(&slot);
-        let result = slot.client().and_then(|client| {
-            client
-                .start_stream(serial, channel, StreamOptions { decrypt: false })
-                .map_err(|error| error.to_string())
-        });
+        let result = slot
+            .client()
+            .map_err(StartError::Message)
+            .and_then(|client| {
+                client
+                    .start_stream(serial, channel, StreamOptions { decrypt })
+                    .map_err(StartError::Api)
+            });
         slot.persist_rotation();
         result.map(|server| Arc::new(server) as Arc<dyn StreamHandle>)
     })
