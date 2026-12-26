@@ -4,7 +4,7 @@ use egui::{Event, Modifiers, PointerButton, Pos2, Role, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
-use ezviz_live::state::{AppState, Channel, Intent, PtzDirection, Secret, Session, Stream};
+use ezviz_live::state::{AppState, Channel, Intent, PtzDirection, Secret, Session, Stream, text};
 use ezviz_live::ui::login::{self, LoginForm, Step};
 use ezviz_live::ui::overlay::Overlay;
 use ezviz_live::ui::ptz::Joystick;
@@ -291,6 +291,16 @@ fn start_button_is_disabled_without_a_selection_and_stop_toggles() {
     stop.click();
     harness.run();
     assert_eq!(harness.state().intents, vec![Intent::ToggleStream]);
+}
+
+#[test]
+fn buffering_shows_only_in_the_live_pill() {
+    let mut harness = overlay_harness();
+    harness.state_mut().state.stream = Stream::Buffering;
+    harness.state_mut().state.status = text::BUFFERING.to_owned();
+    harness.run();
+    harness.get_by_label("LIVE · Garasi · Buffering...");
+    assert!(harness.query_by_label(text::BUFFERING).is_none());
 }
 
 #[test]

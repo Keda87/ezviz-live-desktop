@@ -83,10 +83,11 @@ impl Overlay {
             },
         );
         self.controls.push(toggle);
-        if state.stream == Stream::Playing {
+        if matches!(state.stream, Stream::Playing | Stream::Buffering) {
+            let buffering = state.stream == Stream::Buffering;
             let pos = pos2(toggle.right() + 8.0, top_left.y);
             let pill = float(ctx, "live_pill", Align2::LEFT_TOP, pos, opacity, |ui| {
-                live_pill(ui, live_name);
+                live_pill(ui, live_name, buffering);
             });
             self.controls.push(pill);
         }
@@ -211,13 +212,17 @@ fn sidebar_button(ui: &mut Ui, visible: bool) -> Response {
     response.on_hover_text(name)
 }
 
-fn live_pill(ui: &mut Ui, name: &str) {
+fn live_pill(ui: &mut Ui, name: &str, buffering: bool) {
     theme::float_frame().show(ui, |ui| {
         ui.set_height(ICON_SIZE - 20.0);
         ui.horizontal_centered(|ui| {
             let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 5.0, theme::LIVE);
-            let text = RichText::new(format!("{LIVE} · {name}")).strong();
+            let mut text = format!("{LIVE} · {name}");
+            if buffering {
+                text = format!("{text} · {}", text::BUFFERING);
+            }
+            let text = RichText::new(text).strong();
             ui.add(egui::Label::new(text).extend());
         });
     });
@@ -283,13 +288,14 @@ fn speed_selector(ui: &mut Ui, speed: u8, intents: &mut Vec<Intent>) {
     });
 }
 
-/// The message in the middle of the video: idle, progress or failure.
+/// The message over the video: idle, starting or failure. Buffering only
+/// shows in the LIVE pill, so the picture stays unobstructed.
 fn state_message(ctx: &Context, video: Rect, state: &AppState) {
     let status = state.status.as_str();
-    let busy = matches!(state.stream, Stream::Starting { .. } | Stream::Buffering);
-    // While playing only unusual news (a PTZ failure) is worth covering video.
-    let banner = state.stream == Stream::Playing;
-    if banner && status == text::PLAYING {
+    let busy = matches!(state.stream, Stream::Starting { .. });
+    // While live only unusual news (a PTZ failure) is worth covering video.
+    let banner = matches!(state.stream, Stream::Playing | Stream::Buffering);
+    if banner && matches!(status, text::PLAYING | text::BUFFERING) {
         return;
     }
     let width = (video.width() - 2.0 * theme::MARGIN).min(420.0);
