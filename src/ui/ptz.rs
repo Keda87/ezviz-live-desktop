@@ -4,28 +4,18 @@
 //! edge, STOP the falling edge.
 #![forbid(unsafe_code)]
 
-use egui::{Color32, Painter, Pos2, Rect, Response, Role, Sense, Stroke, Ui, Vec2, WidgetInfo};
+use egui::{Color32, Painter, Pos2, Rect, Role, Sense, Stroke, Ui, Vec2, WidgetInfo};
 
 use super::theme;
 use crate::state::{Intent, PtzDirection};
 
-const BUTTON_HEIGHT: f32 = 34.0;
-const GAP: f32 = 6.0;
-
-/// Pad layout, row by row; `None` is the empty center cell.
-const LAYOUT: [[Option<PtzDirection>; 3]; 3] = [
-    [
-        Some(PtzDirection::UpLeft),
-        Some(PtzDirection::Up),
-        Some(PtzDirection::UpRight),
-    ],
-    [Some(PtzDirection::Left), None, Some(PtzDirection::Right)],
-    [
-        Some(PtzDirection::DownLeft),
-        Some(PtzDirection::Down),
-        Some(PtzDirection::DownRight),
-    ],
-];
+/// Side of one (square) hit target.
+const TARGET: f32 = 44.0;
+/// Distance from the pad center to a button center. At 64 px neighbouring
+/// hit targets do not overlap.
+const RING: f32 = 64.0;
+/// Diameter of the round pad.
+pub const DIAMETER: f32 = 2.0 * (RING + TARGET / 2.0) + 4.0;
 
 /// Accessible name of a pad button (also what UI tests look for).
 pub fn label(direction: PtzDirection) -> &'static str {
@@ -74,7 +64,7 @@ pub fn edges(previous: Option<PtzDirection>, current: Option<PtzDirection>) -> V
 /// Draws an arrow (shaft plus two head strokes) centered on `center`.
 fn paint_arrow(painter: &Painter, center: Pos2, direction: PtzDirection, color: Color32) {
     let v = vector(direction);
-    let stroke = Stroke::new(1.6, color);
+    let stroke = Stroke::new(2.0, color);
     let tip = center + v * 7.0;
     let tail = center - v * 7.0;
     painter.line_segment([tail, tip], stroke);
@@ -96,32 +86,20 @@ impl PtzPad {
         self.held
     }
 
-    /// Draws the pad and returns the press/release intents of this frame.
-    /// A disabled pad releases whatever it held.
+    /// Draws the round pad ([`DIAMETER`] square) and returns the
+    /// press/release intents of this frame. A disabled pad releases whatever
+    /// it held.
     pub fn show(&mut self, ui: &mut Ui, enabled: bool) -> Vec<Intent> {
-        let width = (ui.available_width() - 2.0 * GAP) / 3.0;
+        let (pad, _) = ui.allocate_exact_size(Vec2::splat(DIAMETER), Sense::hover());
+        ui.painter()
+            .circle_filled(pad.center(), DIAMETER / 2.0, theme::FLOAT);
+        ui.painter().circle_filled(pad.center(), 6.0, theme::BORDER);
         let mut current = None;
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(GAP);
-            for row in LAYOUT {
-                ui.horizontal(|ui| {
-                    for cell in row {
-                        let size = Vec2::new(width, BUTTON_HEIGHT);
-                        match cell {
-                            Some(direction) => {
-                                let pressed = pad_button(ui, direction, size, enabled);
-                                if pressed {
-                                    current = Some(direction);
-                                }
-                            }
-                            None => {
-                                ui.allocate_exact_size(size, Sense::hover());
-                            }
-                        }
-                    }
-                });
+        for direction in PtzDirection::ALL {
+            if pad_button(ui, pad.center(), direction, enabled) {
+                current = Some(direction);
             }
-        });
+        }
         let intents = edges(self.held, current);
         self.held = current;
         intents
@@ -129,53 +107,34 @@ impl PtzPad {
 }
 
 /// Draws one button; returns true while the pointer holds it down.
-fn pad_button(ui: &mut Ui, direction: PtzDirection, size: Vec2, enabled: bool) -> bool {
+fn pad_button(ui: &mut Ui, pad: Pos2, direction: PtzDirection, enabled: bool) -> bool {
     let sense = if enabled {
         Sense::drag()
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let rect = Rect::from_center_size(pad + vector(direction) * RING, Vec2::splat(TARGET));
+    let response = ui.interact(rect, ui.id().with(label(direction)), sense);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label(direction)));
     let held = enabled && response.dragged();
-    paint_button(ui, rect, &response, direction, enabled, held);
-    held
-}
-
-fn paint_button(
-    ui: &Ui,
-    rect: Rect,
-    response: &Response,
-    direction: PtzDirection,
-    enabled: bool,
-    held: bool,
-) {
-    let (fill, border) = if held {
-        (theme::BUTTON_PRESSED, theme::BUTTON_HOVER_BORDER)
+    let fill = if held {
+        Some(theme::BUTTON_PRESSED)
     } else if response.hovered() && enabled {
-        (theme::BUTTON_HOVER, theme::BUTTON_HOVER_BORDER)
+        Some(theme::BUTTON_HOVER)
     } else {
-        (theme::BUTTON_FILL, theme::BUTTON_BORDER)
+        None
     };
-    let mut arrow = theme::BUTTON_TEXT;
-    let painter = ui.painter();
-    let (fill, border) = if enabled {
-        (fill, border)
+    if let Some(fill) = fill {
+        ui.painter()
+            .circle_filled(rect.center(), TARGET / 2.0, fill);
+    }
+    let color = if enabled {
+        theme::BUTTON_TEXT
     } else {
-        arrow = Color32::from_rgb(0x64, 0x74, 0x8b);
-        (
-            Color32::from_rgb(0x16, 0x1d, 0x28),
-            Color32::from_rgb(0x20, 0x29, 0x38),
-        )
+        theme::DISABLED_TEXT
     };
-    painter.rect(
-        rect.shrink(0.5),
-        egui::CornerRadius::same(theme::CONTROL_RADIUS),
-        fill,
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-    paint_arrow(painter, rect.center(), direction, arrow);
+    paint_arrow(ui.painter(), rect.center(), direction, color);
+    held
 }
 
 #[cfg(test)]

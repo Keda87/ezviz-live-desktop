@@ -43,6 +43,9 @@ pub const BUTTON_PRESSED: Color32 = rgb(0x17202d);
 pub const SECONDARY_TEXT: Color32 = rgb(0x94a3b8);
 pub const LIST_TEXT: Color32 = rgb(0xcbd5e1);
 pub const LIST_HOVER: Color32 = rgb(0x1e2938);
+/// Semi-transparent backdrop of everything floating over the video.
+pub const FLOAT: Color32 = Color32::from_rgba_premultiplied(17, 17, 17, 220);
+pub const DISABLED_TEXT: Color32 = rgb(0x7a7a7a);
 pub const INPUT_FILL: Color32 = rgb(0x0f141c);
 pub const STATUS_FILL: Color32 = rgb(0x101722);
 pub const STATUS_BORDER: Color32 = rgb(0x243043);

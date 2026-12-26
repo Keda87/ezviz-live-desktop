@@ -39,12 +39,13 @@ fn every_direction_has_a_distinct_label_and_unit_vector() {
 }
 
 #[test]
-fn layout_contains_each_direction_once_around_an_empty_center() {
-    let cells: Vec<Option<PtzDirection>> = LAYOUT.iter().flatten().copied().collect();
-    assert_eq!(cells[4], None);
-    let mut directions: Vec<PtzDirection> = cells.into_iter().flatten().collect();
-    directions.sort_by_key(|d| format!("{d:?}"));
-    let mut all = PtzDirection::ALL.to_vec();
-    all.sort_by_key(|d| format!("{d:?}"));
-    assert_eq!(directions, all);
+fn neighbouring_hit_targets_do_not_overlap() {
+    let rects = PtzDirection::ALL.map(|d| {
+        Rect::from_center_size((vector(d) * RING).to_pos2(), Vec2::splat(TARGET))
+    });
+    for (i, a) in rects.iter().enumerate() {
+        for b in &rects[i + 1..] {
+            assert!(!a.intersects(*b), "{a:?} {b:?}");
+        }
+    }
 }
