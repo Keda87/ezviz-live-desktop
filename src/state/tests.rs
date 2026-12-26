@@ -932,3 +932,19 @@ fn debug_output_never_contains_secrets() {
     }
     assert_eq!(Secret::new("x").expose(), "x");
 }
+
+#[test]
+fn a_failed_start_still_gets_exactly_one_stop_on_release() {
+    let mut rig = Rig::ready();
+    let fx = rig.intent(Intent::PtzPress(PtzDirection::UpLeft));
+    let generation = requests(&fx)[0].generation;
+    rig.respond(generation, Event::PtzFailed("UP START: gagal".into()));
+    assert!(rig.state.ptz_held(), "the camera may still be moving");
+    let fx = rig.intent(Intent::PtzRelease);
+    assert_eq!(
+        ptz_actions(&fx),
+        vec![(PtzAction::Stop, &[PtzCommand::Up, PtzCommand::Left][..])],
+        "one STOP for both diagonal directions"
+    );
+    assert!(rig.intent(Intent::PtzRelease).is_empty());
+}
