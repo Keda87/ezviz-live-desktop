@@ -65,7 +65,7 @@ cargo build --release && cargo generate-rpm      # Fedora RPM (needs cargo-gener
 packaging/macos/build-dmg.sh                     # Apple Silicon only, not verified on a Mac
 ```
 
-`.github/workflows/` is empty, so nothing checks a push. Run fmt, clippy and tests locally.
+`.github/workflows/build.yml` runs fmt, clippy and tests, builds the rpm, deb and dmg, and publishes a release for `v*` tags. Run fmt, clippy and tests locally before pushing.
 
 Use `--mock` for UI work. Without it, the app uses the saved token and real cameras.
 
@@ -96,7 +96,7 @@ Do not "fix" these; they are deliberate:
 - `src/backend/live.rs`: cloud workers, token rotation, stream sessions.
 - `src/player/video.rs`, `mpv.rs`, `gl.rs`: player facade, core handle, render target.
 - `src/cli.rs`, `src/paths.rs`: flags and data locations. A flag change also needs `USAGE` and `README.md`.
-- `Cargo.toml`: dependencies and RPM metadata. A new library loaded with `dlopen` must be added to the RPM `requires`.
+- `Cargo.toml`: dependencies, RPM and deb metadata. A new library loaded with `dlopen` must be added to the RPM `requires` and the deb `depends`.
 
 ## Runtime/Tooling Preferences
 

@@ -1,0 +1,136 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag matches the Cargo.toml version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [[ "$GITHUB_REF_NAME" == "v$version" ]] || {
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          }
+      # Without libmpv and ffmpeg the playback tests skip themselves.
+      - run: sudo apt-get update && sudo apt-get install -y libmpv2 ffmpeg
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  linux:
+    runs-on: ubuntu-24.04
+    # Debian 12 has the oldest glibc of the supported distributions, so one
+    # binary runs on all of them.
+    container: rust:1-bookworm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: apt-get update && apt-get install -y cmake
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
+      - run: cargo build --release --locked
+      - run: cargo deb --no-build
+      - run: cargo generate-rpm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: deb
+          path: target/debian/*.deb
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rpm
+          path: target/generate-rpm/*.rpm
+          if-no-files-found: error
+
+  # Installs each package on a clean system and plays the test pattern, which
+  # catches wrong dependency names and libraries that only dlopen can find.
+  smoke:
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "fedora:latest", package: rpm }
+          - { image: "debian:12", package: deb }
+          - { image: "ubuntu:24.04", package: deb }
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.package }}
+      - name: Install the rpm
+        if: matrix.package == 'rpm'
+        run: dnf install -y ./*.rpm xorg-x11-server-Xvfb
+      - name: Install the deb
+        if: matrix.package == 'deb'
+        run: apt-get update && apt-get install -y --no-install-recommends ./*.deb xvfb
+      - name: Play the test pattern
+        run: |
+          Xvfb :99 -screen 0 1400x900x24 &
+          for _ in {1..50}; do [[ -S /tmp/.X11-unix/X99 ]] && break; sleep 0.2; done
+          DISPLAY=:99 timeout 120 ezviz-live --mock --screenshot shot.png 2>&1 | tee run.log
+          grep -q "loaded Libmpv" run.log
+          test -s shot.png
+
+  macos:
+    # The bundled Homebrew libraries need at least the macOS they were built
+    # for, so build on the oldest Apple Silicon runner.
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: packaging/macos/build-dmg.sh
+      - name: Bundled libmpv loads
+        run: python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "target/macos/EZVIZ Live.app/Contents/Frameworks/libmpv.2.dylib"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dmg
+          path: target/macos/*.dmg
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [check, linux, smoke, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

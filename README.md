@@ -87,6 +87,16 @@ sudo dnf install ./target/generate-rpm/ezviz-live-*.rpm
 The package installs `ezviz-live`, a menu entry and an icon, and pulls in
 libmpv. It targets the Fedora release it was built on or newer.
 
+## Debian/Ubuntu package
+
+```sh
+cargo install cargo-deb            # once
+cargo deb
+sudo apt install ./target/debian/ezviz-live_*.deb
+```
+
+It needs `libmpv2`, so Debian 12 or Ubuntu 24.04 and newer.
+
 ## macOS app (Apple Silicon)
 
 On the Mac, with Rust and [Homebrew](https://brew.sh) installed:
@@ -110,6 +120,18 @@ cargo test
 
 Tests that need libmpv skip themselves when it is not installed. Design notes
 and the spike findings are in `docs/superpowers/`.
+
+### CI and releases
+
+`.github/workflows/build.yml` runs the checks and builds the `.rpm`, `.deb` and
+`.dmg` for every push to `main` and every pull request; the packages are
+attached to the run as artifacts. To publish a GitHub release, set `version` in
+`Cargo.toml`, commit it with `Cargo.lock`, then push the matching tag:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
 
 The bundled Roboto font is licensed under the SIL Open Font License 1.1
 (`assets/fonts/OFL.txt`).

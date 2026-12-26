@@ -56,6 +56,22 @@ assets = [
 "libxkbcommon-x11.so.0()(64bit)" = "*"
 "libwayland-client.so.0()(64bit)" = "*"
 
+# Debian/Ubuntu package: cargo deb
+[package.metadata.deb]
+maintainer = "Keda87 <adiyatmubarak@gmail.com>"
+copyright = "Keda87"
+extended-description = "Live view and PTZ for EZVIZ cameras through the EZVIZ cloud. Unofficial, not affiliated with EZVIZ or Hikvision."
+section = "video"
+# $auto covers linked libraries; the rest are loaded with dlopen at runtime.
+depends = "$auto, libmpv2, libgl1, libegl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0"
+assets = [
+    ["target/release/ezviz-live", "usr/bin/", "755"],
+    ["packaging/linux/ezviz-live.desktop", "usr/share/applications/", "644"],
+    ["packaging/linux/ezviz-live.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["assets/fonts/OFL.txt", "usr/share/doc/ezviz-live/Roboto-OFL.txt", "644"],
+    ["README.md", "usr/share/doc/ezviz-live/README.md", "644"],
+]
+
 # Drop debug symbols from release binaries (about 5 MB smaller).
 [profile.release]
 strip = true
