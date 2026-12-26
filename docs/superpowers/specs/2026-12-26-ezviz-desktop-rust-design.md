@@ -31,7 +31,7 @@ commit; git history keeps it.
 | libmpv linkage | Runtime loading with `libloading` through a minimal hand-written FFI. The `libmpv2` crate is not used. | Packaging option B needs the executable to start without libmpv on disk so it can extract an embedded copy. `libmpv2` links at build time. |
 | Packaging | Windows: one `.exe` with zstd-compressed libmpv embedded. Linux: AppImage. macOS: `.app` inside a `.dmg`. | User choice "B". |
 | Backend | `ezvizapi` (Rust library, git dependency) in-process; no subprocess | Removes proxy process management. |
-| Stream ingest | In-process loopback HTTP server owned by `ezvizapi` serving MPEG-PS to mpv, no ffmpeg. Gated by spike S1. | Debuggable with a plain `mpv URL`, same engine as the `ezvizapi stream proxy` CLI, mpv handles timeouts and reconnects. |
+| Stream ingest | In-process loopback HTTP server owned by `ezvizapi` serving MPEG-PS to mpv, no ffmpeg. Gated by spike S1. | Debuggable with `curl` and any player (S1 captures its PS dump with `curl`), same engine as the `ezvizapi stream proxy` CLI, and mpv's network layer owns buffering and timeouts. |
 | Scope | Feature parity only | User request: rewrite, not redesign. |
 | Repository | In place, branch `rust-rewrite`, Python app untouched at the root until parity | User choice "in-place". |
 | Names | Cargo package and binary `ezviz-live`; app-data directory `ezviz-live` | Matches the window title "EZVIZ Live". |
