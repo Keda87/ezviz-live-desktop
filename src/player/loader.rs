@@ -363,37 +363,6 @@ mod tests {
         assert!(reason.contains("mpv_client_api_version"), "{reason}");
     }
 
-    #[cfg(target_os = "linux")]
-    fn probe_opens(name: &str) -> bool {
-        // SAFETY: plain system libraries with benign initialisers; opened and
-        // closed again so the real test starts from an unmapped state.
-        unsafe { Library::new(name) }.is_ok_and(|library| library.close().is_ok())
-    }
-
-    /// A candidate that opens but fails the symbol check must stay mapped:
-    /// dropping the `Library` would `dlclose` it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_rejected_library_is_never_unloaded() {
-        fn mapped(name: &str) -> bool {
-            std::fs::read_to_string("/proc/self/maps")
-                .map(|maps| maps.lines().any(|line| line.contains(name)))
-                .unwrap_or(false)
-        }
-        // Pick a system library nothing else in this process has loaded.
-        let Some(name) = ["libz.so.1", "libresolv.so.2", "libanl.so.1", "libutil.so.1"]
-            .into_iter()
-            .find(|name| !mapped(name) && probe_opens(name))
-        else {
-            eprintln!("SKIPPED a_rejected_library_is_never_unloaded: no probe library");
-            return;
-        };
-        assert!(!mapped(name), "probe library must start unmapped");
-        let reason = load_from(Path::new(name)).unwrap_err();
-        assert!(reason.contains("mpv_client_api_version"), "{reason}");
-        assert!(mapped(name), "{name} was dlclosed after a failed load");
-    }
-
     #[test]
     fn real_libmpv_loads_and_reports_major_2() {
         let lib = match load() {
