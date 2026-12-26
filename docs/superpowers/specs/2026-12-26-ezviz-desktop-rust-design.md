@@ -369,7 +369,7 @@ Required from `ezvizapi`:
   and the M2 plan must add `StreamServer`.
 - M3: decryption behind `StreamOptions::decrypt`.
 
-The desktop depends on `ezvizapi` from crates.io (`ezvizapi = "0.1.0"`, M1 to
+The desktop depends on `ezvizapi` from crates.io (`ezvizapi = "0.1.1"`, M1 to
 M3 and RTP are in that release). To try unreleased library changes, override it
 locally with an untracked `.cargo/config.toml` `[patch.crates-io]` that points
 at `../ezvizapi-rs`.
