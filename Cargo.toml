@@ -55,3 +55,7 @@ assets = [
 "libxkbcommon.so.0()(64bit)" = "*"
 "libxkbcommon-x11.so.0()(64bit)" = "*"
 "libwayland-client.so.0()(64bit)" = "*"
+
+# Drop debug symbols from release binaries (about 5 MB smaller).
+[profile.release]
+strip = true
