@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -179,13 +179,15 @@ impl LoginWorker {
                 self.emitter.emit(generation, Event::MfaRequired(prompt));
             }
             LoginResult::LoggedIn(token) => {
-                if let Err(error) = save_token(&self.token_path, &token) {
-                    // The session still works in memory; the next start
-                    // will ask for a login again.
-                    tracing::warn!(%error, "could not save the token");
-                }
                 {
+                    // Saved under the lock, so a stream still refreshing the
+                    // previous session cannot overwrite the file.
                     let mut session = lock(&self.session);
+                    if let Err(error) = save_token(&self.token_path, &token) {
+                        // The session still works in memory; the next start
+                        // will ask for a login again.
+                        tracing::warn!(%error, "could not save the token");
+                    }
                     session.token = Some(token);
                     session.rev += 1;
                 }
@@ -199,21 +201,49 @@ impl LoginWorker {
 ///
 /// Each worker has its own slot so a slow call in one (a stream start) never
 /// delays another (PTZ). Refreshing rotates the session, so the token has a
-/// single owner: a slot that rotated it publishes the new token (and saves
+/// single owner: a client that rotated it publishes the new token (and saves
 /// the file) only if nobody else rotated meanwhile, and a slot whose `rev` is
 /// behind rebuilds its client from the session token before the next call.
-/// Limitation: two slots refreshing at the very same moment both use the old
+/// A running stream keeps using the client that started it: when it reconnects
+/// it may rotate the token on its own thread, long after the start returned.
+/// Limitations: two slots refreshing at the very same moment both use the old
 /// refresh id; the loser fails with an expired session and the user logs in
-/// again.
+/// again. A stream whose session another slot has rotated cannot refresh it,
+/// so its reconnect can fail; a new start works.
 struct ClientSlot {
     config: LiveConfig,
     token_path: PathBuf,
     session: Arc<Mutex<Session>>,
     client: Option<EzvizClient>,
-    /// `Session::rev` this client was built from or last published at.
-    rev: u64,
-    /// The token as last seen, to detect refresh rotations.
-    saved: Option<Token>,
+    /// `Session::rev` this client was built from or last published at. Shared
+    /// with the client's rotation callback; written under the session lock.
+    rev: Arc<AtomicU64>,
+}
+
+/// Makes a client's token the session token and saves it, unless the session
+/// moved on since `rev`. Returns false for such a stale client. `token` is read
+/// under the session lock, so an older token cannot overwrite a newer one.
+fn publish(
+    session: &Mutex<Session>,
+    token_path: &Path,
+    rev: &AtomicU64,
+    token: impl FnOnce() -> Token,
+) -> bool {
+    let mut session = lock(session);
+    if session.rev != rev.load(Ordering::Acquire) {
+        return false;
+    }
+    let token = token();
+    if session.token.as_ref() == Some(&token) {
+        return true;
+    }
+    if let Err(error) = save_token(token_path, &token) {
+        tracing::warn!(%error, "could not save the refreshed token");
+    }
+    session.token = Some(token);
+    session.rev += 1;
+    rev.store(session.rev, Ordering::Release);
+    true
 }
 
 impl ClientSlot {
@@ -223,8 +253,7 @@ impl ClientSlot {
             token_path,
             session,
             client: None,
-            rev: 0,
-            saved: None,
+            rev: Arc::default(),
         }
     }
 
@@ -234,40 +263,37 @@ impl ClientSlot {
             let session = lock(&self.session);
             (session.token.clone(), session.rev)
         };
-        if self.client.is_none() || self.rev != rev {
+        if self.client.is_none() || self.rev.load(Ordering::Acquire) != rev {
             let token = token.ok_or_else(|| NOT_LOGGED_IN.to_owned())?;
-            self.client = Some(
-                self.config
-                    .client(None, None, token.clone())
-                    .map_err(|error| error.to_string())?,
-            );
-            self.saved = Some(token);
+            let mut client = self
+                .config
+                .client(None, None, token)
+                .map_err(|error| error.to_string())?;
+            // A new counter: a stream of the previous client keeps the old one
+            // and so stays stale.
+            let rev = Arc::new(AtomicU64::new(rev));
+            client.on_token_rotated({
+                let (session, path, rev) =
+                    (self.session.clone(), self.token_path.clone(), rev.clone());
+                move |token| {
+                    publish(&session, &path, &rev, || token.clone());
+                }
+            });
+            self.client = Some(client);
             self.rev = rev;
         }
         self.client.as_mut().ok_or_else(|| NOT_LOGGED_IN.to_owned())
     }
 
-    /// Publishes a rotation made by this slot's client. When another slot
-    /// published first, this one drops its client instead of overwriting the
-    /// newer token.
-    fn persist_rotation(&mut self) {
+    /// Publishes what the rotation callback does not report (discovered service
+    /// URLs), or drops the client when the session has moved on.
+    fn persist_token(&mut self) {
         let Some(client) = &self.client else { return };
-        let token = client.export_token();
-        if self.saved.as_ref() == Some(&token) {
-            return;
-        }
-        let mut session = lock(&self.session);
-        if session.rev != self.rev {
+        if !publish(&self.session, &self.token_path, &self.rev, || {
+            client.export_token()
+        }) {
             self.client = None;
-            return;
         }
-        if let Err(error) = save_token(&self.token_path, &token) {
-            tracing::warn!(%error, "could not save the refreshed token");
-        }
-        session.token = Some(token.clone());
-        session.rev += 1;
-        self.rev = session.rev;
-        self.saved = Some(token);
     }
 }
 
@@ -281,7 +307,7 @@ impl RequestWorker {
     fn run(mut self) {
         while let Some(request) = self.queue.pop() {
             self.handle(request);
-            self.slot.persist_rotation();
+            self.slot.persist_token();
         }
     }
 
@@ -522,7 +548,7 @@ impl StreamWorker {
                 // R4: the previous session is joined before the next starts.
                 self.session = None;
                 let started = (self.start)(&mut self.slot, &serial, channel, decrypt);
-                self.slot.persist_rotation();
+                self.slot.persist_token();
                 match started {
                     // A newer Start/Stop is already queued: this one is stale.
                     Ok(_) if !self.queue.is_empty() || self.emitter.cancel.is_cancelled() => {}

@@ -383,15 +383,12 @@ fn a_rotated_session_is_saved_to_the_token_file() {
         rig.collect(1),
         vec![reply(1, Event::Channels(vec![camera()]))]
     );
-    // `persist_rotation` runs right after the response is queued.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !std::fs::read_to_string(rig.token_path())
-        .unwrap()
-        .contains("rotated")
-    {
-        assert!(Instant::now() < deadline, "rotated token never saved");
-        thread::sleep(Duration::from_millis(2));
-    }
+    // The rotation is saved before the response is queued.
+    assert!(
+        std::fs::read_to_string(rig.token_path())
+            .unwrap()
+            .contains("rotated")
+    );
 }
 
 #[test]
@@ -1039,9 +1036,11 @@ fn a_rotation_by_one_slot_reaches_the_other_slot_and_the_file() {
     let (session, mut a, mut b) = slot_pair(&fake, &dir);
     b.client().unwrap(); // b holds the old token
 
-    a.client().unwrap().get_page_list().unwrap(); // 401 -> refresh
-    a.persist_rotation();
+    // 401 -> refresh. Published without `persist_token`: a reconnecting stream
+    // refreshes on its own thread, when no worker call follows.
+    a.client().unwrap().get_page_list().unwrap();
     assert_eq!(session_id(&session).as_deref(), Some("rotated"));
+    assert_eq!(a.rev.load(Ordering::Acquire), lock(&session).rev);
     assert!(
         std::fs::read_to_string(dir.path().join("token.json"))
             .unwrap()
@@ -1079,7 +1078,7 @@ fn a_stale_slot_never_overwrites_a_newer_token() {
     }
     // b still holds its old client (not rebuilt), refreshes and tries to publish.
     b.client.as_mut().unwrap().get_page_list().unwrap();
-    b.persist_rotation();
+    b.persist_token();
     assert_eq!(
         session_id(&session).as_deref(),
         Some("newest"),

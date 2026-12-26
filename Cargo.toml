@@ -22,7 +22,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 png = "0.18.1"
 egui = { version = "0.38.1", default-features = false }
-ezvizapi = "0.1.1"
+ezvizapi = "0.2.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -12,7 +12,8 @@ window; there is no Python, no ffmpeg and no subprocess at runtime.
 
 - Login with email and password, including the MFA code step.
 - Camera list from your account, with offline and encrypted markers.
-- Live view for H.264 and H.265 cameras, encrypted or not.
+- Live view for H.264 and H.265 cameras, encrypted or not. A dropped camera
+  connection is retried for about 30 seconds before the stream stops.
 - Virtual analog joystick for PTZ: the knob direction moves the camera (8
   directions), its distance sets the speed, releasing it stops.
 - Video-first layout: the sidebar can be hidden and the floating controls fade
