@@ -311,7 +311,9 @@ on the application. Availability of an LGPL Windows build is verified in D3. A
   context is current there; `render.h` requires the render context to be freed
   before the core is destroyed and calls anything else undefined behavior);
   signal the event thread (flag plus `mpv_wakeup`) and join it so nothing uses
-  the handle any more; `mpv_terminate_destroy`; unload the library last.
+  the handle any more; `mpv_terminate_destroy`. The library is never unloaded:
+  S0 observed a SIGSEGV (exit 139) when the `dlclose` of libmpv ran, so the
+  library handle stays mapped until the process exits.
 - R6. Stale results are discarded by generation id.
 - R7. Secrets: the password is cleared after submit; tokens and passwords are
   never logged; `Debug` implementations of secret-bearing types are redacted.
