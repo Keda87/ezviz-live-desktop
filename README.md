@@ -6,14 +6,17 @@ crate, so no local camera password and no Open Platform key are needed. Video
 is decoded and shown by libmpv inside an [egui](https://github.com/emilk/egui)
 window; there is no Python, no ffmpeg and no subprocess at runtime.
 
-![EZVIZ Live UI (mock mode, test pattern)](assets/screenshot.png)
+![EZVIZ Live showing a camera feed, with private details blurred](assets/screenshot.png)
 
 ## Features
 
 - Login with email and password, including the MFA code step.
 - Camera list from your account, with offline and encrypted markers.
 - Live view for H.264 and H.265 cameras, encrypted or not.
-- PTZ pad (8 directions, speed 1 to 10): hold to move, release to stop.
+- Virtual analog joystick for PTZ: the knob direction moves the camera (8
+  directions), its distance sets the speed, releasing it stops.
+- Video-first layout: the sidebar can be hidden and the floating controls fade
+  while you watch.
 - The token is stored per user with owner-only permissions.
 
 Limitations: no audio yet, and cameras whose encryption key needs a separate
@@ -56,6 +59,8 @@ Environment variables:
 
 - `EZVIZ_LIBMPV`: absolute path of the libmpv to load (tried first).
 - `EZVIZ_LOG`: log filter, for example `EZVIZ_LOG=debug` (default `info`).
+- `EZVIZ_WAYLAND=1`: under WSL the app uses X11 (XWayland) by default to avoid a
+  WSLg compositor crash; this keeps native Wayland.
 
 Without `--portable`, the token and logs live in the per-user data directory
 (`~/.local/share/ezviz-live` on Linux). Tokens, passwords and keys are never
@@ -66,8 +71,8 @@ written to the log.
 1. Start the app and log in. Enter the MFA code if EZVIZ asks for one.
 2. Pick a camera and press **Start** (or double-click it). **Stop** ends the
    stream.
-3. Hold a PTZ arrow to move the camera and release to stop. The speed selector
-   sets the PTZ speed.
+3. Drag the joystick to move the camera and release it to stop. **Kecepatan
+   maks** limits the speed at the rim.
 4. **Login ulang** switches to another account.
 
 ## Development
@@ -80,5 +85,8 @@ cargo test
 
 Tests that need libmpv skip themselves when it is not installed. Design notes
 and the spike findings are in `docs/superpowers/`.
+
+The bundled Roboto font is licensed under the SIL Open Font License 1.1
+(`assets/fonts/OFL.txt`).
 
 The app is unofficial and not affiliated with EZVIZ or Hikvision.
