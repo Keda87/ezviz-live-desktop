@@ -12,3 +12,7 @@ proxy.log
 .DS_Store
 .idea/
 .vscode/
+
+/target/
+/packaging/out/
+/.cargo/config.toml

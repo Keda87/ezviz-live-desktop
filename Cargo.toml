@@ -1,0 +1,31 @@
+[package]
+name = "ezviz-live"
+version = "0.1.0"
+edition = "2024"
+description = "EZVIZ live viewer (egui + libmpv)"
+publish = false
+
+[lib]
+name = "ezviz_live"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ezviz-live"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "wayland", "default_fonts"] }
+libloading = "0.8"
+serde_json = "1"
+directories = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+png = "0.18.1"
+egui = { version = "0.38.1", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+egui_kittest = "0.38.1"
+tempfile = "3"
