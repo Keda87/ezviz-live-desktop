@@ -401,11 +401,17 @@ flowchart LR
 | Phase | Deliverable | Done when |
 |---|---|---|
 | S0 | Throwaway window that plays a local file through libmpv loaded at runtime | Works on WSLg under Wayland and under X11; no crash on resize or close; `ldd` of the binary shows no libmpv; findings recorded (call site of `render`, GL-current requirement at shutdown, whether `LC_NUMERIC` handling is needed). |
-| S1 | Raw MPEG-PS dump from a real camera played with `mpv` | First frame within 3 seconds, no audio/video desync, decision recorded: direct PS, native remux, or developer-only ffmpeg. |
+| S1 | Raw MPEG-PS dump from a real camera played with the S0 example player | First frame within 3 seconds, no audio/video desync, decision recorded: direct PS, native remux, or developer-only ffmpeg. |
 | D0 | Application skeleton, theme, layout, `MockBackend`, state machine | Visual parity screenshot, unit and UI tests pass, soak test of R8 passes against the mock. |
 | D1 | Real login with MFA, channel list, PTZ | Manual smoke on a real account. |
 | D2 | Live stream, encrypted and unencrypted | Whole parity inventory verified by the user on real cameras; Python files deleted. |
 | D3 | Release pipeline | Artifacts for the three OS from CI; clean-machine checks per Acceptance below; `NOTICE`; README rewritten. |
+
+Development machine (Fedora 42 on WSL2): the libmpv 2.5 runtime is installed.
+The `mpv` CLI and `mpv-devel` are not, and neither is needed because libmpv is
+loaded at runtime; S0 and S1 therefore use the example player instead of the
+CLI. The `ffmpeg` CLI is present, which is enough to generate test clips for
+S0.
 
 ## Risks
 
