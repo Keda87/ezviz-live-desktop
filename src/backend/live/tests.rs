@@ -3,7 +3,7 @@ use crate::state::{Channel, PtzAction, Secret};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::{Duration, Instant};
 
 const PUBLIC_KEY: &str = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDcG61CgiiHPzsLp9c/V5qqv9yj9DI0wWK+OCkHu3JCAR76kLVZrKaQZ42eEuZ/qsMLGhV2ke1nDz/c6P4LsxBxzFrzvDxFNgtpfaGLs+P+VvMoLKjRbtLwc+vxNbVxVSuI3T6rfNHCiNwpOl3rbPeUB41pxK8xXuWBIvosNqw6mQIDAQAB";
@@ -512,22 +512,224 @@ fn a_cancelled_login_is_discarded_even_if_the_cloud_answers_later() {
     assert!(rig.backend.poll().is_empty());
 }
 
+/// A scripted stream server. `alive` counts running instances so tests can
+/// assert that sessions never overlap.
+struct FakeServer {
+    status: Arc<Mutex<StreamStatus>>,
+    alive: Arc<AtomicUsize>,
+}
+
+impl StreamHandle for FakeServer {
+    fn url(&self) -> &str {
+        "http://127.0.0.1:1/fake.ps"
+    }
+
+    fn status(&self) -> StreamStatus {
+        lock(&self.status).clone()
+    }
+}
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        self.alive.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct Streams {
+    rig: Rig,
+    alive: Arc<AtomicUsize>,
+    /// Status cell of every server started, so tests can script it without
+    /// keeping a server alive.
+    started: Arc<Mutex<Vec<Arc<Mutex<StreamStatus>>>>>,
+    /// `Err` makes the next start fail with that message.
+    fail_with: Arc<Mutex<Option<String>>>,
+}
+
+impl Streams {
+    fn new() -> Self {
+        let alive = Arc::new(AtomicUsize::new(0));
+        let started: Arc<Mutex<Vec<Arc<Mutex<StreamStatus>>>>> = Arc::default();
+        let fail_with: Arc<Mutex<Option<String>>> = Arc::default();
+        let starter: Starter = Box::new({
+            let (alive, started, fail_with) = (alive.clone(), started.clone(), fail_with.clone());
+            move |_serial, _channel| {
+                assert_eq!(alive.load(Ordering::Acquire), 0, "sessions overlap");
+                if let Some(message) = lock(&fail_with).take() {
+                    return Err(message);
+                }
+                alive.fetch_add(1, Ordering::AcqRel);
+                let status = Arc::new(Mutex::new(StreamStatus::Connecting));
+                lock(&started).push(status.clone());
+                Ok(Arc::new(FakeServer {
+                    status,
+                    alive: alive.clone(),
+                }))
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LiveBackend::build(
+            dir.path().join("token.json"),
+            Arc::new(|| {}),
+            LiveConfig::default(),
+            Some(starter),
+        )
+        .unwrap();
+        Self {
+            rig: Rig { backend, dir },
+            alive,
+            started,
+            fail_with,
+        }
+    }
+
+    fn start(&mut self, n: u64) {
+        self.rig.send(
+            n,
+            Command::StartStream {
+                serial: "AA1111111".into(),
+                channel: 1,
+                decrypt: false,
+            },
+        );
+    }
+
+    fn set_status(&self, index: usize, status: StreamStatus) {
+        *lock(&lock(&self.started)[index]) = status;
+    }
+}
+
+fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn ready(n: u64) -> Response {
+    reply(
+        n,
+        Event::StreamReady {
+            url: "http://127.0.0.1:1/fake.ps".into(),
+        },
+    )
+}
+
 #[test]
-fn start_stream_fails_immediately_and_stop_stream_is_silent() {
-    let mut rig = Rig::new(LiveConfig::default());
-    rig.send(
-        4,
+fn stream_ready_carries_the_url_and_generation() {
+    let mut s = Streams::new();
+    s.start(4);
+    assert_eq!(s.rig.collect(1), vec![ready(4)]);
+}
+
+#[test]
+fn start_failure_is_reported_as_stream_failed() {
+    let mut s = Streams::new();
+    *lock(&s.fail_with) = Some("device is not reachable".into());
+    s.start(2);
+    assert_eq!(
+        s.rig.collect(1),
+        vec![reply(
+            2,
+            Event::StreamFailed("device is not reachable".into())
+        )]
+    );
+    assert_eq!(s.alive.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn decrypt_is_refused_without_starting_a_server() {
+    let mut s = Streams::new();
+    s.rig.send(
+        3,
         Command::StartStream {
             serial: "AA1111111".into(),
             channel: 1,
             decrypt: true,
         },
     );
-    rig.send(4, Command::StopStream);
+    assert_eq!(
+        s.rig.collect(1),
+        vec![reply(3, Event::StreamFailed(ENCRYPTED_UNSUPPORTED.into()))]
+    );
+    assert!(lock(&s.started).is_empty());
+}
+
+#[test]
+fn the_end_of_a_playing_stream_is_reported_once_as_ended() {
+    let mut s = Streams::new();
+    s.start(1);
+    s.rig.collect(1);
+    s.set_status(0, StreamStatus::Streaming);
+    thread::sleep(Duration::from_millis(250));
+    s.set_status(0, StreamStatus::Ended("camera stopped".into()));
+    assert_eq!(s.rig.collect(1), vec![reply(1, Event::StreamEnded)]);
+    thread::sleep(Duration::from_millis(300));
+    assert!(s.rig.backend.poll().is_empty(), "reported only once");
+}
+
+#[test]
+fn a_stream_that_ends_before_any_media_fails_with_the_reason() {
+    let mut s = Streams::new();
+    s.start(1);
+    s.rig.collect(1);
+    s.set_status(0, StreamStatus::Ended("camera unreachable".into()));
+    assert_eq!(
+        s.rig.collect(1),
+        vec![reply(1, Event::StreamFailed("camera unreachable".into()))]
+    );
+}
+
+#[test]
+fn stop_drops_the_server_and_silences_the_session() {
+    let mut s = Streams::new();
+    s.start(1);
+    s.rig.collect(1);
+    s.rig.send(1, Command::StopStream);
+    eventually("server to stop", || s.alive.load(Ordering::Acquire) == 0);
+    // An end status after stop must not produce an event.
+    s.set_status(0, StreamStatus::Ended("late".into()));
+    thread::sleep(Duration::from_millis(250));
+    assert!(s.rig.backend.poll().is_empty());
+}
+
+#[test]
+fn restart_joins_the_previous_session_before_starting_the_next() {
+    let mut s = Streams::new();
+    for n in 1..=5 {
+        s.start(n);
+        // The starter asserts `alive == 0` on every start.
+        assert_eq!(s.rig.collect(1), vec![ready(n)]);
+        assert_eq!(s.alive.load(Ordering::Acquire), 1);
+    }
+    assert_eq!(lock(&s.started).len(), 5);
+}
+
+#[test]
+fn a_start_without_login_fails_with_the_login_message() {
+    let mut rig = Rig::new(LiveConfig::default());
+    rig.send(
+        1,
+        Command::StartStream {
+            serial: "AA1111111".into(),
+            channel: 1,
+            decrypt: false,
+        },
+    );
     assert_eq!(
         rig.collect(1),
-        vec![reply(4, Event::StreamFailed(STREAM_UNSUPPORTED.into()))]
+        vec![reply(1, Event::StreamFailed(NOT_LOGGED_IN.into()))]
     );
+}
+
+#[test]
+fn drop_stops_a_running_stream() {
+    let mut s = Streams::new();
+    s.start(1);
+    s.rig.collect(1);
+    let alive = s.alive.clone();
+    drop(s);
+    assert_eq!(alive.load(Ordering::Acquire), 0);
 }
 
 #[test]

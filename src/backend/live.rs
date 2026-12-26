@@ -13,8 +13,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use ezvizapi::{EzvizClient, LoginResult, Token, load_token, save_token};
+use ezvizapi::{
+    EzvizClient, LoginResult, StreamOptions, StreamServer, StreamStatus, Token, load_token,
+    save_token,
+};
 
 use super::workers::{CancelToken, Emitter, RequestQueue};
 use super::{Backend, Wake};
@@ -25,7 +29,10 @@ const LOGIN_QUEUE: usize = 8;
 const REQUEST_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 256;
 const NOT_LOGGED_IN: &str = "Belum login";
-const STREAM_UNSUPPORTED: &str = "Stream belum didukung";
+const ENCRYPTED_UNSUPPORTED: &str = "Kamera terenkripsi belum didukung";
+const STREAM_QUEUE: usize = 16;
+/// How often a running stream is checked for its end.
+const STREAM_POLL: Duration = Duration::from_millis(100);
 const MFA_REJECTED: &str = "Kode MFA ditolak";
 
 /// Where the backend connects. The default is the real EZVIZ cloud; tests
@@ -182,26 +189,19 @@ impl LoginWorker {
     }
 }
 
-struct RequestWorker {
+/// The cloud client both workers share. One client, so a refresh that rotates
+/// the session is never raced by a second client holding the old one.
+struct ClientSlot {
     config: LiveConfig,
     token_path: PathBuf,
     session: Arc<Mutex<Session>>,
-    queue: Arc<RequestQueue>,
-    emitter: Emitter,
     client: Option<EzvizClient>,
     epoch: u64,
     /// The token as last saved, to detect refresh rotations.
     saved: Option<Token>,
 }
 
-impl RequestWorker {
-    fn run(mut self) {
-        while let Some(request) = self.queue.pop() {
-            self.handle(request);
-            self.persist_rotation();
-        }
-    }
-
+impl ClientSlot {
     /// Rebuilds the client when a new login replaced the session.
     fn client(&mut self) -> Result<&mut EzvizClient, String> {
         let (token, epoch) = {
@@ -240,9 +240,24 @@ impl RequestWorker {
         }
         self.saved = Some(token);
     }
+}
+
+struct RequestWorker {
+    slot: Arc<Mutex<ClientSlot>>,
+    queue: Arc<RequestQueue>,
+    emitter: Emitter,
+}
+
+impl RequestWorker {
+    fn run(self) {
+        while let Some(request) = self.queue.pop() {
+            self.handle(request);
+            lock(&self.slot).persist_rotation();
+        }
+    }
 
     fn handle(
-        &mut self,
+        &self,
         Request {
             generation,
             command,
@@ -253,10 +268,10 @@ impl RequestWorker {
         }
         match command {
             Command::LoadChannels => {
-                let event = match self
+                let result = lock(&self.slot)
                     .client()
-                    .and_then(|client| client.get_page_list().map_err(|error| error.to_string()))
-                {
+                    .and_then(|client| client.get_page_list().map_err(|error| error.to_string()));
+                let event = match result {
                     Ok(page) => Event::Channels(parse_channels(&page)),
                     Err(message) => Event::ChannelsFailed(message),
                 };
@@ -279,17 +294,17 @@ impl RequestWorker {
 
     /// Sends the commands in order and stops at the first error.
     fn ptz(
-        &mut self,
+        &self,
         serial: &str,
         channel: u8,
         commands: &[PtzCommand],
         action: &str,
         speed: u8,
     ) -> Result<(), String> {
-        let cancel = self.emitter.cancel.clone();
-        let client = self.client()?;
+        let mut slot = lock(&self.slot);
+        let client = slot.client()?;
         for command in commands {
-            if cancel.is_cancelled() {
+            if self.emitter.cancel.is_cancelled() {
                 break;
             }
             client
@@ -300,11 +315,171 @@ impl RequestWorker {
     }
 }
 
+/// What the stream worker needs from a running local stream server.
+trait StreamHandle: Send + Sync {
+    fn url(&self) -> &str;
+    fn status(&self) -> StreamStatus;
+}
+
+impl StreamHandle for StreamServer {
+    fn url(&self) -> &str {
+        StreamServer::url(self)
+    }
+
+    fn status(&self) -> StreamStatus {
+        StreamServer::status(self)
+    }
+}
+
+/// Starts a stream for `(serial, channel)`; blocking (HTTP).
+type Starter = Box<dyn FnMut(&str, u8) -> Result<Arc<dyn StreamHandle>, String> + Send>;
+
+/// One running stream: the server plus the thread that reports its end.
+/// Dropping it cancels and joins the poller, then stops and joins the server
+/// (R1, R4).
+struct StreamSession {
+    cancel: Arc<CancelToken>,
+    poller: Option<JoinHandle<()>>,
+    /// Held so the server stops only after the poller is joined.
+    _server: Arc<dyn StreamHandle>,
+}
+
+impl StreamSession {
+    fn spawn(
+        generation: Generation,
+        server: Arc<dyn StreamHandle>,
+        emitter: &Emitter,
+    ) -> io::Result<Self> {
+        let cancel = CancelToken::new();
+        let emitter = emitter.with_cancel(cancel.clone());
+        let polled = server.clone();
+        let poller = thread::Builder::new()
+            .name("live-stream-poll".into())
+            .spawn(move || poll_stream(generation, &*polled, &emitter))?;
+        Ok(Self {
+            cancel,
+            poller: Some(poller),
+            _server: server,
+        })
+    }
+}
+
+impl Drop for StreamSession {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(poller) = self.poller.take()
+            && poller.join().is_err()
+        {
+            tracing::error!("live stream poller panicked");
+        }
+        // `_server` is the last reference now; dropping it stops the server.
+    }
+}
+
+/// Reports the end of the stream once: `StreamEnded` after media flowed,
+/// `StreamFailed` when it ended before any media.
+fn poll_stream(generation: Generation, server: &dyn StreamHandle, emitter: &Emitter) {
+    let mut streamed = false;
+    while !emitter.cancel.sleep(STREAM_POLL) {
+        match server.status() {
+            StreamStatus::Connecting => {}
+            StreamStatus::Streaming => streamed = true,
+            StreamStatus::Ended(reason) => {
+                let event = if streamed {
+                    Event::StreamEnded
+                } else {
+                    Event::StreamFailed(reason)
+                };
+                emitter.emit(generation, event);
+                return;
+            }
+        }
+    }
+}
+
+struct StreamWorker {
+    start: Starter,
+    queue: Arc<RequestQueue>,
+    emitter: Emitter,
+    session: Option<StreamSession>,
+}
+
+impl StreamWorker {
+    fn run(mut self) {
+        while let Some(request) = self.queue.pop() {
+            self.handle(request);
+        }
+        // `self.session` is dropped here: cancelled and joined.
+    }
+
+    fn handle(
+        &mut self,
+        Request {
+            generation,
+            command,
+        }: Request,
+    ) {
+        match command {
+            Command::StopStream => self.session = None,
+            Command::StartStream {
+                serial,
+                channel,
+                decrypt,
+            } => {
+                // R4: the previous session is joined before the next starts.
+                self.session = None;
+                if decrypt {
+                    self.emitter.emit(
+                        generation,
+                        Event::StreamFailed(ENCRYPTED_UNSUPPORTED.into()),
+                    );
+                    return;
+                }
+                match (self.start)(&serial, channel) {
+                    // A newer Start/Stop is already queued: this one is stale.
+                    Ok(_) if !self.queue.is_empty() || self.emitter.cancel.is_cancelled() => {}
+                    Ok(server) => {
+                        let url = server.url().to_owned();
+                        match StreamSession::spawn(generation, server, &self.emitter) {
+                            Ok(session) => {
+                                self.session = Some(session);
+                                self.emitter.emit(generation, Event::StreamReady { url });
+                            }
+                            Err(error) => {
+                                self.emitter
+                                    .emit(generation, Event::StreamFailed(error.to_string()));
+                            }
+                        }
+                    }
+                    Err(message) => {
+                        self.emitter.emit(generation, Event::StreamFailed(message));
+                    }
+                }
+            }
+            _ => tracing::error!("live stream worker got a command it does not handle"),
+        }
+    }
+}
+
+/// The production starter: `start_stream` on the shared client.
+fn real_starter(slot: Arc<Mutex<ClientSlot>>) -> Starter {
+    Box::new(move |serial, channel| {
+        let mut slot = lock(&slot);
+        let result = slot.client().and_then(|client| {
+            client
+                .start_stream(serial, channel, StreamOptions { decrypt: false })
+                .map_err(|error| error.to_string())
+        });
+        slot.persist_rotation();
+        result.map(|server| Arc::new(server) as Arc<dyn StreamHandle>)
+    })
+}
+
 pub struct LiveBackend {
     login_queue: Arc<RequestQueue>,
     request_queue: Arc<RequestQueue>,
+    stream_queue: Arc<RequestQueue>,
     events: Receiver<Response>,
-    emitter: Emitter,
     cancel: Arc<CancelToken>,
     cancelled: Arc<AtomicU64>,
     workers: Vec<JoinHandle<()>>,
@@ -317,6 +492,16 @@ impl LiveBackend {
     }
 
     pub fn with_config(token_path: PathBuf, wake: Wake, config: LiveConfig) -> io::Result<Self> {
+        Self::build(token_path, wake, config, None)
+    }
+
+    /// `starter` replaces the real stream start (tests).
+    fn build(
+        token_path: PathBuf,
+        wake: Wake,
+        config: LiveConfig,
+        starter: Option<Starter>,
+    ) -> io::Result<Self> {
         let token = match load_token(&token_path) {
             Ok(token) => Some(token),
             Err(ezvizapi::Error::TokenNotFound(_)) => None,
@@ -328,6 +513,7 @@ impl LiveBackend {
         let session = Arc::new(Mutex::new(Session { token, epoch: 0 }));
         let login_queue = Arc::new(RequestQueue::new(LOGIN_QUEUE));
         let request_queue = Arc::new(RequestQueue::new(REQUEST_QUEUE));
+        let stream_queue = Arc::new(RequestQueue::new(STREAM_QUEUE));
         let (events_tx, events) = sync_channel(EVENT_QUEUE);
         let cancel = CancelToken::new();
         let cancelled = Arc::new(AtomicU64::new(u64::MAX));
@@ -346,21 +532,31 @@ impl LiveBackend {
             cancelled: cancelled.clone(),
             pending: None,
         };
-        let request = RequestWorker {
+        let slot = Arc::new(Mutex::new(ClientSlot {
             config,
             token_path,
             session,
-            queue: request_queue.clone(),
-            emitter: emitter.clone(),
             client: None,
             epoch: 0,
             saved: None,
+        }));
+        let request = RequestWorker {
+            slot: slot.clone(),
+            queue: request_queue.clone(),
+            emitter: emitter.clone(),
+        };
+        let start = starter.unwrap_or_else(|| real_starter(slot));
+        let stream = StreamWorker {
+            start,
+            queue: stream_queue.clone(),
+            emitter: emitter.clone(),
+            session: None,
         };
         let mut backend = Self {
             login_queue,
             request_queue,
+            stream_queue,
             events,
-            emitter,
             cancel,
             cancelled,
             workers: Vec::new(),
@@ -376,6 +572,11 @@ impl LiveBackend {
                 .name("live-requests".into())
                 .spawn(move || request.run())?,
         );
+        backend.workers.push(
+            thread::Builder::new()
+                .name("live-stream".into())
+                .spawn(move || stream.run())?,
+        );
         Ok(backend)
     }
 }
@@ -390,13 +591,7 @@ impl Backend for LiveBackend {
                 &self.login_queue
             }
             Command::LoadChannels | Command::Ptz { .. } => &self.request_queue,
-            Command::StartStream { .. } => {
-                // M2: no fake success.
-                self.emitter
-                    .try_emit(generation, Event::StreamFailed(STREAM_UNSUPPORTED.into()));
-                return;
-            }
-            Command::StopStream => return,
+            Command::StartStream { .. } | Command::StopStream => &self.stream_queue,
         };
         if !queue.push(request) {
             tracing::warn!("live backend queue full or closed; request dropped");
@@ -413,6 +608,7 @@ impl Drop for LiveBackend {
         self.cancel.cancel();
         self.login_queue.close();
         self.request_queue.close();
+        self.stream_queue.close();
         for handle in self.workers.drain(..) {
             if handle.join().is_err() {
                 tracing::error!("live worker thread panicked");
