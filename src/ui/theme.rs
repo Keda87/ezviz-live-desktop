@@ -5,8 +5,9 @@
 use std::sync::Arc;
 
 use egui::{
-    Button, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Frame, Margin, Response,
-    RichText, Stroke, Style, TextStyle, Ui, Vec2,
+    Align2, Button, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
+    Frame, Margin, Response, RichText, Role, Sense, Stroke, StrokeKind, Style, TextStyle, Ui, Vec2,
+    WidgetInfo,
 };
 
 /// Corner radius of floating panels and dialogs.
@@ -180,14 +181,42 @@ pub fn primary_button(ui: &mut Ui, enabled: bool, text: &str) -> Response {
     .inner
 }
 
-/// Full-width quiet button (`Batal`, `Login ulang`).
+/// Seconds of the hover-in and hover-out fade.
+const HOVER_FADE: f32 = 0.15;
+
+/// Full-width quiet button (`Batal`, `Login ulang`): filled so it reads as a
+/// button at rest; on hover the fill lightens and the border takes the accent,
+/// fading in and out.
 pub fn secondary_button(ui: &mut Ui, text: &str) -> Response {
-    let width = ui.available_width();
-    ui.add(
-        Button::new(text)
-            .fill(Color32::TRANSPARENT)
-            .min_size(Vec2::new(width, 36.0)),
-    )
+    let size = Vec2::new(ui.available_width(), 36.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), text));
+    let active = response.hovered() || response.has_focus();
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(response.id, active, HOVER_FADE);
+    let fill = if response.is_pointer_button_down_on() {
+        BUTTON_PRESSED
+    } else {
+        BUTTON_FILL.lerp_to_gamma(BUTTON_HOVER, hover)
+    };
+    let border = BORDER.lerp_to_gamma(ACCENT, hover);
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        radius(CONTROL_RADIUS),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        TextStyle::Button.resolve(ui.style()),
+        TEXT,
+    );
+    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// Frame of a panel floating over the video.
