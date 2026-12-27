@@ -55,6 +55,18 @@ chmod u+w "$lib"
 dylibbundler -of -cd -b -x "$lib" -d "$app/Contents/Frameworks" -p @loader_path/ -s "$(brew --prefix)/lib"
 install_name_tool -id @loader_path/libmpv.2.dylib "$lib"
 
+# dylibbundler rewrites every rpath of a library to the same value, and macOS
+# 15.4+ refuses to load a library with duplicate rpaths: keep one of each.
+rpaths() { otool -l "$1" | awk '$2 == "LC_RPATH" { found = 1 } found && $1 == "path" { print $2; found = 0 }'; }
+for dylib in "$app/Contents/Frameworks"/*.dylib; do
+    for rpath in $(rpaths "$dylib" | sort | uniq -d); do
+        while rpaths "$dylib" | grep -Fx -- "$rpath" >/dev/null; do
+            install_name_tool -delete_rpath "$rpath" "$dylib"
+        done
+        install_name_tool -add_rpath "$rpath" "$dylib"
+    done
+done
+
 # Ad-hoc signature: arm64 refuses to run modified, unsigned code.
 find "$app/Contents/Frameworks" -name '*.dylib' -exec codesign --force -s - {} \;
 codesign --force -s - "$app"
