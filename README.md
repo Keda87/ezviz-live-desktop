@@ -38,6 +38,9 @@ sudo dnf install mpv-libs         # Fedora (RPM Fusion)
 brew install mpv                  # macOS
 ```
 
+The Windows installer and the macOS app bundle libmpv. For a Windows build of
+your own, put `libmpv-2.dll` next to `ezviz-live.exe`.
+
 If libmpv is missing the app still starts: login, camera list and PTZ work,
 and Start is disabled with a message.
 
@@ -64,8 +67,8 @@ Environment variables:
   WSLg compositor crash; this keeps native Wayland.
 
 Without `--portable`, the token and logs live in the per-user data directory
-(`~/.local/share/ezviz-live` on Linux). Tokens, passwords and keys are never
-written to the log.
+(`~/.local/share/ezviz-live` on Linux, `%APPDATA%\ezviz-live\data` on Windows).
+Tokens, passwords and keys are never written to the log.
 
 ## Usage
 
@@ -111,6 +114,21 @@ The app is signed ad hoc and not notarized, so macOS blocks the first launch:
 allow it in **System Settings > Privacy & Security > Open Anyway**. This script
 has not been verified on a Mac yet.
 
+## Windows installer (64-bit, Windows 10 or newer)
+
+On Windows, with [Rust](https://rustup.rs) and its MSVC build tools,
+[7-Zip](https://7-zip.org) and [Inno Setup 6](https://jrsoftware.org/isinfo.php)
+installed:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\windows\build-installer.ps1
+```
+
+It builds `target\windows\EZVIZ-Live-<version>-x64-setup.exe` with libmpv
+bundled; the script downloads the newest LGPL build. The installer needs no
+administrator rights. It is not signed, so SmartScreen warns at the first
+launch: choose **More info > Run anyway**. Uninstalling keeps the token and logs.
+
 ## Development
 
 ```sh
@@ -124,9 +142,9 @@ and the spike findings are in `docs/superpowers/`.
 
 ### CI and releases
 
-`.github/workflows/build.yml` runs the checks and builds the `.rpm`, `.deb` and
-`.dmg` for every push to `main` and every pull request; the packages are
-attached to the run as artifacts. To publish a GitHub release, set `version` in
+`.github/workflows/build.yml` runs the checks and builds the `.rpm`, `.deb`,
+`.dmg` and Windows installer for every push to `main` and every pull request;
+the packages are attached to the run as artifacts. To publish a GitHub release, set `version` in
 `Cargo.toml`, commit it with `Cargo.lock`, then push the matching tag:
 
 ```sh

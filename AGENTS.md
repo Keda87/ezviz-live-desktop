@@ -45,7 +45,7 @@ Every PTZ START also needs its STOP. Paths that end motion go through `flush_ptz
 | `src/player/` | libmpv loader, FFI mirrors, core handle, GL rendering; the only place for `unsafe` |
 | `src/ui/` | Widgets, dialogs and theme tokens |
 | `tests/` | Integration, soak and UI tests |
-| `packaging/` | Linux desktop files and the macOS dmg script |
+|`packaging/`|Linux desktop files, the macOS dmg script and the Windows installer|
 | `docs/superpowers/` | Design spec and spike findings |
 
 The spec is partly out of date. It still describes the Python app, an AppImage, a Windows build with embedded libmpv and an arrow PTZ pad. When it disagrees with the code or `README.md`, trust the code.
@@ -63,9 +63,10 @@ cargo test
 
 cargo build --release && cargo generate-rpm      # Fedora RPM (needs cargo-generate-rpm)
 packaging/macos/build-dmg.sh                     # Apple Silicon only, not verified on a Mac
+packaging\windows\build-installer.ps1            # on Windows: MSVC, 7-Zip, Inno Setup 6
 ```
 
-`.github/workflows/build.yml` runs fmt, clippy and tests, builds the rpm, deb and dmg, and publishes a release for `v*` tags. Run fmt, clippy and tests locally before pushing.
+`.github/workflows/build.yml` runs fmt, clippy and tests, builds the rpm, deb, dmg and Windows installer, and publishes a release for `v*` tags. Run fmt, clippy and tests locally before pushing.
 
 Use `--mock` for UI work. Without it, the app uses the saved token and real cameras.
 

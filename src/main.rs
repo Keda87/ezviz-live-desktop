@@ -1,5 +1,7 @@
 //! EZVIZ Live: thin binary around the `ezviz_live` library.
 #![forbid(unsafe_code)]
+// No console window next to the app; debug builds keep it for the logs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -90,13 +92,20 @@ fn main() -> eframe::Result {
     let mock = cli.mock;
     let token_file = paths.token_file.clone();
 
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("EZVIZ Live")
+        .with_app_id("ezviz-live")
+        .with_inner_size([1360.0, 820.0])
+        .with_min_inner_size([900.0, 560.0]);
+    // eframe would otherwise replace the icon of the executable with its own.
+    #[cfg(windows)]
+    let viewport = viewport.with_icon(
+        eframe::icon_data::from_png_bytes(include_bytes!("../packaging/windows/icon.png"))
+            .expect("the bundled icon is a valid PNG"),
+    );
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("EZVIZ Live")
-            .with_app_id("ezviz-live")
-            .with_inner_size([1360.0, 820.0])
-            .with_min_inner_size([900.0, 560.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

@@ -118,9 +118,61 @@ jobs:
           path: target/macos/*.dmg
           if-no-files-found: error
 
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: packaging/windows/build-installer.ps1
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: target/windows/*-setup.exe
+          if-no-files-found: error
+
+  windows-smoke:
+    needs: windows
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows
+      - name: Install
+        run: |
+          $setup = Start-Process (Get-Item *-setup.exe) '/VERYSILENT /SUPPRESSMSGBOXES /DIR=C:\ezviz' -Wait -PassThru
+          if ($setup.ExitCode) { throw "Setup failed: $($setup.ExitCode)" }
+      - name: No VC++ runtime needed
+        run: if (Select-String -Path C:\ezviz\ezviz-live.exe -Pattern 'VCRUNTIME140' -Quiet) { throw 'Linked to the VC++ runtime' }
+      # The runner has no GPU and Windows itself only offers OpenGL 1.1.
+      - name: Add a software OpenGL
+        run: |
+          Invoke-WebRequest https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z -OutFile mesa.7z
+          if ((Get-FileHash mesa.7z).Hash -ne '13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c') { throw 'SHA-256 mismatch' }
+          7z e -y -oC:\ezviz mesa.7z x64\opengl32.dll x64\libgallium_wgl.dll
+          if ($LASTEXITCODE) { throw '7z failed' }
+      - name: Play the test pattern
+        run: |
+          $env:GALLIUM_DRIVER = 'llvmpipe'
+          $app = Start-Process C:\ezviz\ezviz-live.exe '--portable --mock --screenshot shot.png' -PassThru
+          $finished = $app.WaitForExit(120000)
+          $log = Get-Content C:\ezviz\ezviz-live-data\logs\ezviz-live.log -Raw
+          $log
+          if (-not $finished) { $app.Kill(); throw 'Timed out' }
+          if ($log -notmatch 'loaded Libmpv\(C:\\ezviz\\libmpv-2\.dll') { throw 'The bundled libmpv was not loaded' }
+          if (-not (Test-Path shot.png)) { throw 'No screenshot' }
+
   release:
     if: github.ref_type == 'tag'
-    needs: [check, linux, smoke, macos]
+    needs: [check, linux, smoke, macos, windows, windows-smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
