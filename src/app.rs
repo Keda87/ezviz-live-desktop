@@ -213,7 +213,13 @@ impl App {
                     Some(on) => PlayerEvent::Buffering(on),
                     None => continue,
                 },
-                MpvEvent::EndFile { error } => PlayerEvent::EndFile { error },
+                MpvEvent::EndFile { error } => {
+                    match &error {
+                        Some(error) => tracing::warn!(%error, "playback failed"),
+                        None => tracing::info!("playback ended"),
+                    }
+                    PlayerEvent::EndFile { error }
+                }
                 MpvEvent::Shutdown => continue,
             });
         }

@@ -459,7 +459,7 @@ struct StreamSession {
     cancel: Arc<CancelToken>,
     poller: Option<JoinHandle<()>>,
     /// Held so the server stops only after the poller is joined.
-    _server: Arc<dyn StreamHandle>,
+    server: Arc<dyn StreamHandle>,
 }
 
 impl StreamSession {
@@ -477,7 +477,7 @@ impl StreamSession {
         Ok(Self {
             cancel,
             poller: Some(poller),
-            _server: server,
+            server,
         })
     }
 }
@@ -490,7 +490,12 @@ impl Drop for StreamSession {
         {
             tracing::error!("live stream poller panicked");
         }
-        // `_server` is the last reference now; dropping it stops the server.
+        // Logged here and not by the poller: mpv can notice the end first, and
+        // then the poller is cancelled before it sees the reason.
+        if let StreamStatus::Ended(reason) = self.server.status() {
+            tracing::info!(%reason, "camera session ended");
+        }
+        // `server` is the last reference now; dropping it stops the server.
     }
 }
 
@@ -556,6 +561,7 @@ impl StreamWorker {
                         let url = server.url().to_owned();
                         match StreamSession::spawn(generation, server, &self.emitter) {
                             Ok(session) => {
+                                tracing::info!(decrypt, "stream opened");
                                 self.session = Some(session);
                                 self.emitter.emit(generation, Event::StreamReady { url });
                             }
