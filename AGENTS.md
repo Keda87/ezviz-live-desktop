@@ -66,7 +66,7 @@ packaging/macos/build-dmg.sh                     # Apple Silicon only, not verif
 packaging\windows\build-installer.ps1            # on Windows: MSVC, 7-Zip, Inno Setup 6
 ```
 
-`.github/workflows/build.yml` runs fmt, clippy and tests, builds the rpm, deb, dmg and Windows installer, and publishes a release for `v*` tags. Run fmt, clippy and tests locally before pushing.
+`.github/workflows/build.yml` runs fmt, clippy and tests, builds the rpm, deb, dmg and Windows installer, and publishes a release for `v*` tags. Run fmt, clippy and tests locally before pushing. To release, set `version` in `Cargo.toml`, commit it with `Cargo.lock`, then push the matching tag.
 
 Use `--mock` for UI work. Without it, the app uses the saved token and real cameras.
 
@@ -96,7 +96,7 @@ Do not "fix" these; they are deliberate:
 - `src/state.rs`: `Intent`, `Command`, `Event`, `Effect`, `reduce`.
 - `src/backend/live.rs`: cloud workers, token rotation, stream sessions.
 - `src/player/video.rs`, `mpv.rs`, `gl.rs`: player facade, core handle, render target.
-- `src/cli.rs`, `src/paths.rs`: flags and data locations. A flag change also needs `USAGE` and `README.md`.
+- `src/cli.rs`, `src/paths.rs`: flags and data locations. A flag change also needs `USAGE`.
 - `Cargo.toml`: dependencies, RPM and deb metadata. A new library loaded with `dlopen` must be added to the RPM `requires` and the deb `depends`.
 
 ## Runtime/Tooling Preferences
