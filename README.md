@@ -11,20 +11,27 @@ Unofficial desktop live viewer for EZVIZ cameras, for Windows, macOS and Linux.
 ## Features
 
 - Log in with your EZVIZ account, including the MFA code step.
-- Camera list with offline and encrypted markers.
-- Live H.264 and H.265 video that reconnects when the connection drops.
-- Virtual joystick to pan and tilt the camera (PTZ).
-- Motion alarms: when motion detection is on for the selected camera (set in
-  the EZVIZ phone app), a **Riwayat** tab lists the latest 20 alarms with
-  pictures (click one to enlarge it, then **Unduh** and **Putar** to
-  download and play 30 seconds from the camera's SD card, with a slider to rewind and
-  skip forward) and new motion raises a notification. The camera is checked every
-  10 seconds while the app is open.
+- Camera list that shows which cameras are offline.
+- Live H.264 and H.265 video, also from encrypted cameras. It reconnects when the
+  connection drops, and starts again by itself when the picture stays frozen for a
+  minute.
+- Virtual joystick to pan and tilt the camera (PTZ), with adjustable speed.
+- Motion history: the **Riwayat** tab lists the latest 20 alarms of the selected
+  camera, grouped by day. Click one to enlarge its picture.
+- Playback of alarms: **Unduh** downloads 30 seconds of video from the camera's
+  SD card to your Downloads folder, and **Putar** plays it, with a slider to
+  rewind and skip forward.
+- Notifications for new motion on the selected camera, which is checked every 10
+  seconds while the app is open. On Windows, clicking one opens the **Riwayat** tab.
 - Screenshots (PNG) and recordings (MKV, original quality, no sound), saved in
   your Downloads folder.
 
-There is no audio yet, and cameras that need a separate verification code are
-not supported. The interface is in Indonesian.
+The motion features need motion detection to be on for that camera; set it in the
+EZVIZ phone app, then restart Ezviz Live.
+
+The app plays no sound yet, though downloaded SD card videos do contain it.
+Cameras that need a separate verification code are not supported. The interface is
+in Indonesian.
 
 Written in Rust with:
 
@@ -43,6 +50,16 @@ Get the latest version from the
 | macOS, **Apple Silicon (ARM) only** | `.dmg` | Intel Macs are not supported. Not notarized: allow the first launch in **System Settings > Privacy & Security > Open Anyway**. |
 | Debian 12, Ubuntu 24.04 or newer | `.deb` | `sudo apt install ./ezviz-live_*.deb` |
 | Fedora | `.rpm` | `sudo dnf install ./ezviz-live-*.rpm` |
+
+### Log file
+
+Include it when you report a problem:
+
+| System | Location |
+|---|---|
+| Windows | `%APPDATA%\ezviz-live\data\logs\ezviz-live.log` |
+| macOS | `~/Library/Application Support/ezviz-live/logs/ezviz-live.log` |
+| Linux | `~/.local/share/ezviz-live/logs/ezviz-live.log` |
 
 ## Build from source
 
