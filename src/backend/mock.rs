@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use super::workers::{CancelToken, Emitter, RequestQueue};
 use super::{Backend, Wake};
-use crate::state::{Channel, Command, Event, Generation, Request, Response};
+use crate::state::{
+    Alarm, Channel, ClipFile, Command, Event, Generation, Picture, Request, Response, Secret,
+};
 
 const REQUEST_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 256;
@@ -45,23 +47,54 @@ pub struct MockScript {
     pub stream: StreamScript,
     /// `Some(m)`: every PTZ START fails with `m`.
     pub ptz_error: Option<String>,
+    /// Every camera has these alarms, newest first.
+    pub alarms: Vec<Alarm>,
+    /// A new motion alarm appears on every n-th `LoadAlarms`.
+    pub new_alarm_every: Option<usize>,
 }
 
 /// The cameras of the visual reference: one online and encrypted, one online
 /// and plain, one offline. Serials are invented.
 pub fn demo_channels() -> Vec<Channel> {
-    let channel = |name: &str, serial: &str, online: bool, encrypted: bool| Channel {
+    let channel = |name: &str, serial: &str, online: bool, encrypted: bool, armed: bool| Channel {
         serial: serial.to_owned(),
         channel: 1,
         label: format!("{name}  ({serial} ch1)"),
         online,
         encrypted,
+        armed,
     };
     vec![
-        channel("Garasi", "AA1111111", true, true),
-        channel("Teras", "BB2222222", true, false),
-        channel("Halaman", "CC3333333", false, false),
+        channel("Garasi", "AA1111111", true, true, true),
+        channel("Teras", "BB2222222", true, false, false),
+        channel("Halaman", "CC3333333", false, false, false),
     ]
+}
+
+fn demo_alarm(minute: usize) -> Alarm {
+    Alarm {
+        id: format!("demo-{minute}"),
+        time: format!("2026-01-01 08:{minute:02}:00"),
+        picture: Some(Secret::new("mock://picture")),
+    }
+}
+
+fn demo_alarms() -> Vec<Alarm> {
+    vec![demo_alarm(2), demo_alarm(1)]
+}
+
+fn demo_picture() -> Picture {
+    let (width, height) = (16, 9);
+    let rgba = (0..width * height)
+        .flat_map(|i| [(i % width * 16) as u8, 90, 140, 255])
+        .collect();
+    Picture {
+        width,
+        height,
+        rgba,
+        // Not an image file: the preview falls back to the thumbnail.
+        file: Vec::new().into(),
+    }
 }
 
 impl MockScript {
@@ -77,6 +110,8 @@ impl MockScript {
                 ends_after: None,
             },
             ptz_error: None,
+            alarms: demo_alarms(),
+            new_alarm_every: None,
         }
     }
 
@@ -88,6 +123,7 @@ impl MockScript {
                 after: Duration::from_millis(400),
                 ends_after: None,
             },
+            new_alarm_every: Some(2),
             ..Self::instant()
         }
     }
@@ -164,6 +200,7 @@ struct Worker {
     processed: Arc<Mutex<Vec<Command>>>,
     mfa_pending: Option<Generation>,
     stream: Option<StreamSession>,
+    alarm_polls: usize,
 }
 
 impl Worker {
@@ -270,6 +307,38 @@ impl Worker {
                 }
             }
             Command::StopStream => self.stream = None,
+            Command::LoadAlarms { .. } => {
+                if self.delay() {
+                    return;
+                }
+                self.alarm_polls += 1;
+                if let Some(every) = self.script.new_alarm_every
+                    && self.alarm_polls.is_multiple_of(every)
+                {
+                    let minute = 2 + self.alarm_polls / every;
+                    self.script.alarms.insert(0, demo_alarm(minute % 60));
+                    self.script.alarms.truncate(20);
+                }
+                self.emitter
+                    .emit(generation, Event::Alarms(self.script.alarms.clone()));
+            }
+            Command::DownloadClip { id, .. } => {
+                if !self.delay() {
+                    // Nothing is saved; it plays like the mock streams.
+                    let file = Some(ClipFile {
+                        path: "mock://clip".into(),
+                        complete: true,
+                    });
+                    self.emitter.emit(generation, Event::Clip { id, file });
+                }
+            }
+            Command::LoadAlarmImage { id, .. } => {
+                if !self.delay() {
+                    let picture = Some(demo_picture());
+                    self.emitter
+                        .emit(generation, Event::AlarmImage { id, picture });
+                }
+            }
         }
     }
 }
@@ -308,6 +377,7 @@ impl MockBackend {
             processed: processed.clone(),
             mfa_pending: None,
             stream: None,
+            alarm_polls: 0,
         };
         let handle = thread::Builder::new()
             .name("mock-worker".into())

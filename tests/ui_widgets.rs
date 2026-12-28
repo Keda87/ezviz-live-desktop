@@ -151,6 +151,7 @@ fn camera(name: &str, serial: &str, online: bool, encrypted: bool) -> Channel {
         label: format!("{name}  ({serial} ch1)"),
         online,
         encrypted,
+        armed: false,
     }
 }
 
@@ -168,8 +169,9 @@ fn sidebar_harness_with_dt(probe: SidebarProbe, step_dt: f32) -> Harness<'static
                 let view = SidebarView {
                     channels: &p.channels,
                     selected: p.selected,
+                    history_tab: None,
                 };
-                let intents = sidebar::show(ui, &view);
+                let intents = sidebar::show(ui, &view, |_| {});
                 p.intents.extend(intents);
             },
             probe,

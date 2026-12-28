@@ -18,7 +18,7 @@ struct Seen {
 type Handler = dyn Fn(&Seen) -> Value + Send + Sync;
 
 /// A local HTTP server answering every request through `handler`. `{host}`
-/// in a response stands for the server's own address.
+/// in a response stands for the server's own address; `__bytes` is sent as is.
 struct Fake {
     host: String,
     seen: Arc<Mutex<Vec<Seen>>>,
@@ -112,13 +112,18 @@ fn serve_one(stream: std::net::TcpStream, host: &str, seen: &Mutex<Vec<Seen>>, h
     lock(seen).push(request.clone());
     let response = handler(&request);
     let status = response["__status"].as_u64().unwrap_or(200);
-    let payload = response.to_string().replace("{host}", host);
-    // The client may have gone away (cancelled test): ignore write errors.
-    let _ = write!(
-        reader.get_mut(),
-        "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
+    let payload: Vec<u8> = match response.get("__bytes") {
+        Some(bytes) => serde_json::from_value(bytes.clone()).unwrap(),
+        None => response.to_string().replace("{host}", host).into_bytes(),
+    };
+    let mut message = format!(
+        "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
         payload.len()
-    );
+    )
+    .into_bytes();
+    message.extend(payload);
+    // The client may have gone away (cancelled test): ignore write errors.
+    let _ = reader.get_mut().write_all(&message);
 }
 
 fn ok() -> Value {
@@ -168,9 +173,13 @@ impl Rig {
     }
 
     fn in_dir(dir: tempfile::TempDir, config: LiveConfig) -> Self {
-        let backend =
-            LiveBackend::with_config(dir.path().join("token.json"), Arc::new(|| {}), config)
-                .unwrap();
+        let backend = LiveBackend::with_config(
+            dir.path().join("token.json"),
+            dir.path().join("clips"),
+            Arc::new(|| {}),
+            config,
+        )
+        .unwrap();
         Self { backend, dir }
     }
 
@@ -229,6 +238,7 @@ fn camera() -> Channel {
         label: "Garasi  (AA1111111 ch1)".into(),
         online: true,
         encrypted: true,
+        armed: false,
     }
 }
 
@@ -633,6 +643,7 @@ impl Streams {
         let dir = tempfile::tempdir().unwrap();
         let backend = LiveBackend::build(
             dir.path().join("token.json"),
+            dir.path().join("clips"),
             Arc::new(|| {}),
             config,
             Some(starter),
@@ -1122,4 +1133,113 @@ fn a_saturated_stream_queue_still_ends_with_the_stop_and_no_server() {
     });
     thread::sleep(Duration::from_millis(150));
     assert!(s.rig.backend.poll().is_empty());
+}
+
+#[test]
+fn pictures_open_after_the_camera_key_was_changed() {
+    const KEY_PATH: &str = "/api/device/query/encryptkey";
+    let picture = |key: &str| {
+        let mut file = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(16, 9)
+            .write_to(&mut file, image::ImageFormat::Jpeg)
+            .unwrap();
+        json!({"__bytes": alarms::tests::encrypt(file.get_ref(), key)})
+    };
+    let current = Arc::new(Mutex::new("OLDKEY"));
+    let fake = Fake::start({
+        let current = current.clone();
+        move |request| match request.path.as_str() {
+            KEY_PATH => json!({"resultCode": "0", "encryptkey": *lock(&current)}),
+            "/old" => picture("OLDKEY"),
+            "/new" => picture("NEWKEY"),
+            "/lost" => picture("LOST"),
+            _ => cloud(request),
+        }
+    });
+    let mut rig = Rig::new(fake.config());
+    rig.send(1, login(PASSWORD));
+    rig.collect(1);
+    let mut opens = |path: &str| {
+        let url = Secret::new(format!("http://{}{path}", fake.host));
+        let (serial, id) = ("AA1111111".into(), "a1".into());
+        rig.send(2, Command::LoadAlarmImage { serial, id, url });
+        let got = rig.collect(1);
+        matches!(&got[0].event, Event::AlarmImage { picture, .. } if picture.is_some())
+    };
+    assert!(opens("/old"));
+    *lock(&current) = "NEWKEY";
+    assert!(opens("/new"));
+    assert!(opens("/old"), "the earlier key is still known");
+    // The cloud is not asked again and again for a key it does not have.
+    assert!(!opens("/lost") && !opens("/lost"));
+    let asked = fake.paths().iter().filter(|path| *path == KEY_PATH).count();
+    assert_eq!(asked, 3);
+}
+
+#[test]
+fn a_recording_that_cannot_be_fetched_is_answered() {
+    let fake = Fake::start(cloud);
+    let mut rig = Rig::new(fake.config());
+    rig.send(
+        7,
+        Command::DownloadClip {
+            serial: "AA1111111".into(),
+            channel: 1,
+            camera: "Garasi".into(),
+            id: "a1".into(),
+            time: "not a time".into(),
+            encrypted: false,
+        },
+    );
+    let (id, file) = ("a1".into(), None);
+    assert_eq!(rig.collect(1), vec![reply(7, Event::Clip { id, file })]);
+    assert!(!rig.dir.path().join("clips").exists());
+}
+
+#[test]
+fn alarms_reach_the_cloud_and_a_bad_picture_is_none() {
+    let fake = Fake::start(|request| match request.path.as_str() {
+        "/v3/alarms/v2/advanced" => json!({"meta": {"code": 200}, "alarms": [{
+            "alarmId": "a1",
+            "alarmStartTimeStr": "2026-01-01 08:00:00",
+            "sampleName": "Motion",
+            "channelNo": 1,
+            "picUrl": "http://{host}/picture",
+        }]}),
+        "/picture" => json!({"not": "a picture"}),
+        _ => cloud(request),
+    });
+    let mut rig = Rig::new(fake.config());
+    rig.send(1, login(PASSWORD));
+    rig.collect(1);
+    rig.send(
+        3,
+        Command::LoadAlarms {
+            serial: "AA1111111".into(),
+            channel: 1,
+        },
+    );
+    let got = rig.collect(1);
+    let Event::Alarms(alarms) = &got[0].event else {
+        panic!("{got:?}");
+    };
+    let url = alarms[0].picture.clone().unwrap();
+    rig.send(
+        4,
+        Command::LoadAlarmImage {
+            serial: "AA1111111".into(),
+            id: "a1".into(),
+            url,
+        },
+    );
+    assert_eq!(
+        rig.collect(1),
+        vec![reply(
+            4,
+            Event::AlarmImage {
+                id: "a1".into(),
+                picture: None,
+            }
+        )]
+    );
 }

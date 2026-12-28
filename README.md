@@ -14,6 +14,12 @@ Unofficial desktop live viewer for EZVIZ cameras, for Windows, macOS and Linux.
 - Camera list with offline and encrypted markers.
 - Live H.264 and H.265 video that reconnects when the connection drops.
 - Virtual joystick to pan and tilt the camera (PTZ).
+- Motion alarms: when motion detection is on for the selected camera (set in
+  the EZVIZ phone app), a **Riwayat** tab lists the latest 20 alarms with
+  pictures (click one to enlarge it, then **Unduh** and **Putar** to
+  download and play 30 seconds from the camera's SD card, with a slider to rewind and
+  skip forward) and new motion raises a notification. The camera is checked every
+  10 seconds while the app is open.
 - Screenshots (PNG) and recordings (MKV, original quality, no sound), saved in
   your Downloads folder.
 

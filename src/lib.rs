@@ -7,6 +7,7 @@ pub mod capture;
 pub mod channels;
 pub mod cli;
 pub mod logging;
+pub mod notify;
 pub mod paths;
 pub mod player;
 pub mod screenshot;

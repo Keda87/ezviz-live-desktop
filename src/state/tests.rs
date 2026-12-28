@@ -8,14 +8,16 @@ fn channel(serial: &str, online: bool, encrypted: bool) -> Channel {
         label: format!("Cam  ({serial} ch1)"),
         online,
         encrypted,
+        armed: false,
     }
 }
 
 /// Online encrypted, online plain, offline.
 fn sample_channels() -> Vec<Channel> {
+    let armed = |c: Channel| Channel { armed: true, ..c };
     vec![
-        channel("AA1111111", true, true),
-        channel("BB2222222", true, false),
+        armed(channel("AA1111111", true, true)),
+        armed(channel("BB2222222", true, false)),
         channel("CC3333333", false, false),
     ]
 }
@@ -61,6 +63,15 @@ impl Rig {
 
     fn player(&mut self, generation: Generation, event: PlayerEvent) -> Vec<Effect> {
         self.input(Input::Player { generation, event })
+    }
+
+    /// Effects of a tick other than alarm polling, which runs on its own.
+    fn tick(&mut self) -> Vec<Effect> {
+        let mut fx = self.input(Input::Tick);
+        fx.retain(
+            |e| !matches!(e, Effect::Send(r) if matches!(r.command, Command::LoadAlarms { .. })),
+        );
+        fx
     }
 
     fn advance(&mut self, by: Duration) {
@@ -531,15 +542,15 @@ fn deadline_expiry_fails_the_start_exactly_at_25_seconds() {
     let mut rig = Rig::ready();
     rig.start_stream();
     rig.advance(Duration::from_millis(24_999));
-    assert!(rig.input(Input::Tick).is_empty());
+    assert!(rig.tick().is_empty());
     assert!(matches!(rig.state.stream, Stream::Starting { .. }));
     rig.advance(Duration::from_millis(1));
-    let fx = rig.input(Input::Tick);
+    let fx = rig.tick();
     assert_eq!(rig.state.stream, Stream::Idle);
     assert_eq!(rig.state.status, text::STREAM_TIMEOUT);
     assert_eq!(commands(&fx), vec![&Command::StopStream]);
     // A further tick does nothing.
-    assert!(rig.input(Input::Tick).is_empty());
+    assert!(rig.tick().is_empty());
 }
 
 #[test]
@@ -548,7 +559,7 @@ fn deadline_does_not_apply_once_playing() {
     let generation = rig.start_stream();
     rig.player(generation, PlayerEvent::FileLoaded);
     rig.advance(Duration::from_secs(3600));
-    assert!(rig.input(Input::Tick).is_empty());
+    assert!(rig.tick().is_empty());
     assert_eq!(rig.state.stream, Stream::Playing);
 }
 
@@ -1163,5 +1174,272 @@ fn the_result_is_shown_for_five_seconds_even_after_the_stream_ended() {
     rig.advance(TOAST_TIME);
     rig.input(Input::Tick);
     assert_eq!(rig.state.toast, None);
-    assert_eq!(rig.state.next_deadline(), None);
+    // Only the next alarm poll is left.
+    let poll = rig.state.watch.as_ref().map(AlarmWatch::next_poll);
+    assert_eq!(rig.state.next_deadline(), poll);
+}
+
+fn alarm(id: &str, minute: u8) -> Alarm {
+    Alarm {
+        id: id.to_owned(),
+        time: format!("2026-01-01 08:{minute:02}:00"),
+        picture: Some(Secret::new("https://example.invalid/p")),
+    }
+}
+
+fn notifications(fx: &[Effect]) -> usize {
+    fx.iter()
+        .filter(|e| matches!(e, Effect::Notify { .. }))
+        .count()
+}
+
+/// Ticks and returns the generation of the poll that was sent.
+fn poll(rig: &mut Rig) -> Generation {
+    let fx = rig.input(Input::Tick);
+    let request = requests(&fx)[0];
+    assert!(matches!(request.command, Command::LoadAlarms { .. }));
+    request.generation
+}
+
+#[test]
+fn alarms_are_polled_one_at_a_time_after_each_answer() {
+    let mut rig = Rig::ready();
+    let generation = poll(&mut rig);
+    rig.advance(POLL_INTERVAL);
+    assert!(rig.input(Input::Tick).is_empty());
+    rig.respond(generation, Event::Alarms(Vec::new()));
+    assert!(rig.input(Input::Tick).is_empty());
+    rig.advance(POLL_INTERVAL);
+    assert_eq!(poll(&mut rig), generation);
+}
+
+#[test]
+fn only_alarms_newer_than_the_first_answer_notify_once() {
+    let mut rig = Rig::ready();
+    let generation = poll(&mut rig);
+    let first = rig.respond(generation, Event::Alarms(vec![alarm("a", 1)]));
+    assert_eq!(notifications(&first), 0);
+    let both = vec![alarm("c", 3), alarm("b", 2), alarm("a", 1)];
+    let second = rig.respond(generation, Event::Alarms(both.clone()));
+    assert_eq!(notifications(&second), 1);
+    let repeated = rig.respond(generation, Event::Alarms(both));
+    assert_eq!(notifications(&repeated), 0);
+    // The newest one was deleted: what remains is old.
+    let shorter = rig.respond(generation, Event::Alarms(vec![alarm("a", 1)]));
+    assert_eq!(notifications(&shorter), 0);
+}
+
+#[test]
+fn the_first_alarm_of_a_quiet_camera_notifies() {
+    let mut rig = Rig::ready();
+    let generation = poll(&mut rig);
+    rig.respond(generation, Event::Alarms(Vec::new()));
+    let fx = rig.respond(generation, Event::Alarms(vec![alarm("a", 1)]));
+    assert_eq!(notifications(&fx), 1);
+}
+
+#[test]
+fn answers_of_the_previous_camera_are_ignored() {
+    let mut rig = Rig::ready();
+    let old = poll(&mut rig);
+    rig.intent(Intent::SelectChannel(1));
+    let new = poll(&mut rig);
+    assert_ne!(old, new);
+    rig.respond(old, Event::Alarms(vec![alarm("a", 1)]));
+    assert!(
+        rig.state
+            .watch
+            .as_ref()
+            .is_some_and(|w| w.alarms.is_empty())
+    );
+}
+
+/// Id of the alarm whose picture is requested.
+fn wanted_picture(fx: &[Effect]) -> Option<String> {
+    match commands(fx).as_slice() {
+        [Command::LoadAlarmImage { id, .. }] => Some(id.clone()),
+        [] => None,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn pictures_load_one_by_one_only_while_the_history_is_open() {
+    let mut rig = Rig::ready();
+    let generation = poll(&mut rig);
+    let closed = rig.respond(
+        generation,
+        Event::Alarms(vec![alarm("b", 2), alarm("a", 1)]),
+    );
+    assert!(closed.is_empty());
+    let opened = rig.intent(Intent::ShowHistory(true));
+    assert_eq!(wanted_picture(&opened), Some("b".to_owned()));
+    let next = rig.respond(
+        generation,
+        Event::AlarmImage {
+            id: "b".to_owned(),
+            picture: None,
+        },
+    );
+    assert_eq!(wanted_picture(&next), Some("a".to_owned()));
+    let done = rig.respond(
+        generation,
+        Event::AlarmImage {
+            id: "a".to_owned(),
+            picture: None,
+        },
+    );
+    assert_eq!(wanted_picture(&done), None);
+}
+
+#[test]
+fn a_poll_does_not_request_the_picture_in_flight_again() {
+    let mut rig = Rig::ready();
+    let generation = poll(&mut rig);
+    let alarms = Event::Alarms(vec![alarm("b", 2), alarm("a", 1)]);
+    rig.respond(generation, alarms.clone());
+    let fx = rig.intent(Intent::ShowHistory(true));
+    assert_eq!(wanted_picture(&fx), Some("b".to_owned()));
+    rig.advance(POLL_INTERVAL);
+    let fx = rig.respond(generation, alarms.clone());
+    assert_eq!(wanted_picture(&fx), None);
+    // A request that got lost must not stop the others for good.
+    rig.advance(Duration::from_secs(60));
+    let fx = rig.respond(generation, alarms);
+    assert_eq!(wanted_picture(&fx), Some("b".to_owned()));
+}
+
+#[test]
+fn a_failed_picture_is_tried_three_times_once_per_poll() {
+    let mut rig = Rig::ready();
+    let generation = poll(&mut rig);
+    rig.intent(Intent::ShowHistory(true));
+    for attempt in 1..=5 {
+        let fx = rig.respond(generation, Event::Alarms(vec![alarm("a", 1)]));
+        let wanted = wanted_picture(&fx);
+        assert_eq!(wanted.is_some(), attempt <= 3, "attempt {attempt}");
+        if let Some(id) = wanted {
+            let fx = rig.respond(generation, Event::AlarmImage { id, picture: None });
+            assert_eq!(wanted_picture(&fx), None);
+        }
+    }
+}
+
+#[test]
+fn a_disarmed_camera_is_not_polled_and_leaves_the_history_tab() {
+    let mut rig = Rig::ready();
+    poll(&mut rig);
+    rig.intent(Intent::ShowHistory(true));
+    rig.intent(Intent::SelectChannel(2));
+    assert!(rig.input(Input::Tick).is_empty());
+    assert!(rig.state.watch.is_none() && !rig.state.history_open);
+}
+
+fn clip_file(complete: bool) -> Option<ClipFile> {
+    Some(ClipFile {
+        path: "/v/a.mpg".into(),
+        complete,
+    })
+}
+
+/// A rig that shows alarm "a".
+fn with_alarm() -> Rig {
+    let mut rig = Rig::ready();
+    let generation = poll(&mut rig);
+    rig.respond(generation, Event::Alarms(vec![alarm("a", 1)]));
+    rig
+}
+
+/// Asks for the recording of alarm "a" and answers with `file`.
+fn download(rig: &mut Rig, file: Option<ClipFile>) {
+    let fx = rig.intent(Intent::DownloadClip("a".to_owned()));
+    let session = requests(&fx)[0].generation;
+    let id = "a".to_owned();
+    rig.respond(session, Event::Clip { id, file });
+}
+
+#[test]
+fn an_incomplete_recording_plays_and_a_failed_retry_keeps_it() {
+    let mut rig = with_alarm();
+    download(&mut rig, clip_file(false));
+    let toast = rig.state.toast.clone().unwrap();
+    assert!(!toast.error && toast.text.starts_with(text::CLIP_INCOMPLETE));
+    assert!(rig.state.download_enabled("a"));
+    download(&mut rig, None);
+    assert!(rig.state.toast.as_ref().is_some_and(|toast| toast.error));
+    let fx = rig.intent(Intent::PlayClip("a".to_owned()));
+    assert!(matches!(fx.last(), Some(Effect::PlayerLoad { .. })));
+}
+
+#[test]
+fn a_recording_that_cannot_be_opened_can_be_downloaded_again() {
+    let mut rig = with_alarm();
+    download(&mut rig, clip_file(true));
+    assert!(!rig.state.download_enabled("a"));
+    rig.intent(Intent::PlayClip("a".to_owned()));
+    let generation = rig.state.stream_generation().unwrap();
+    let error = Some("loading failed".to_owned());
+    rig.player(generation, PlayerEvent::EndFile { error });
+    assert_eq!(rig.state.stream, Stream::Idle);
+    assert_eq!(rig.state.status, text::CLIP_UNPLAYABLE);
+    assert!(rig.state.download_enabled("a"));
+}
+
+#[test]
+fn a_new_login_does_not_wait_for_an_old_download() {
+    let mut rig = with_alarm();
+    rig.intent(Intent::DownloadClip("a".to_owned()));
+    assert!(!rig.state.download_enabled("a"));
+    rig.intent(Intent::Relogin);
+    let fx = rig.intent(creds("me@example.com", "pw"));
+    let login = requests(&fx)[0].generation;
+    rig.respond(login, Event::LoginOk);
+    assert!(rig.state.download_enabled("a"));
+}
+
+#[test]
+fn a_recording_is_played_only_after_it_was_downloaded() {
+    let mut rig = Rig::ready();
+    let generation = poll(&mut rig);
+    rig.respond(
+        generation,
+        Event::Alarms(vec![alarm("a", 1), alarm("b", 2)]),
+    );
+    assert!(rig.intent(Intent::PlayClip("a".to_owned())).is_empty());
+    let fx = rig.intent(Intent::DownloadClip("a".to_owned()));
+    let request = requests(&fx)[0];
+    let Command::DownloadClip { camera, time, .. } = &request.command else {
+        panic!("{request:?}");
+    };
+    // The file is named after these, whatever is selected when it is saved.
+    assert_eq!(camera, "Cam");
+    assert_eq!(time, "2026-01-01 08:01:00");
+    let session = request.generation;
+    // One at a time.
+    assert!(rig.intent(Intent::DownloadClip("b".to_owned())).is_empty());
+    let id = "a".to_owned();
+    let file = clip_file(true);
+    rig.respond(session, Event::Clip { id, file });
+    let live = rig.start_stream();
+    let fx = rig.intent(Intent::PlayClip("a".to_owned()));
+    assert!(fx.contains(&Effect::PlayerStop));
+    assert!(matches!(
+        fx.last(),
+        Some(Effect::PlayerLoad { url, generation }) if url == "/v/a.mpg" && *generation != live
+    ));
+    assert_eq!(rig.state.toggle_label(), text::BACK_TO_LIVE);
+    rig.input(Input::ClipPosition(ClipPosition {
+        at: 1000,
+        length: 28_000,
+    }));
+    let fx = rig.intent(Intent::Seek(99_000));
+    assert_eq!(fx, vec![Effect::PlayerSeek(28_000)]);
+    let fx = rig.intent(Intent::ToggleStream);
+    assert!(
+        commands(&fx)
+            .iter()
+            .any(|c| matches!(c, Command::StartStream { .. }))
+    );
+    assert_eq!(rig.state.playing_clip, None);
+    assert!(rig.intent(Intent::Seek(0)).is_empty());
 }

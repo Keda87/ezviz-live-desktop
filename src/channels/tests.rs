@@ -44,6 +44,7 @@ fn builds_the_label_channel_online_and_encrypted_fields() {
             label: "Garasi  (AA1111111 ch1)".into(),
             online: true,
             encrypted: true,
+            armed: false,
         }
     );
     // Numeric string index, plain device.
@@ -131,6 +132,7 @@ fn camera(online: bool, encrypted: bool) -> Channel {
         label: "Garasi  (AA1111111 ch1)".into(),
         online,
         encrypted,
+        armed: false,
     }
 }
 

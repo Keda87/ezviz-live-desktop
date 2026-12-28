@@ -92,6 +92,7 @@ fn constants_match_the_headers() {
     assert_eq!(MPV_FORMAT_NONE, 0);
     assert_eq!(MPV_FORMAT_STRING, 1);
     assert_eq!(MPV_FORMAT_FLAG, 3);
+    assert_eq!(MPV_FORMAT_DOUBLE, 5);
     assert_eq!(MPV_EVENT_NONE, 0);
     assert_eq!(MPV_EVENT_SHUTDOWN, 1);
     assert_eq!(MPV_EVENT_LOG_MESSAGE, 2);

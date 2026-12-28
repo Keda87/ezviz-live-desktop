@@ -2,6 +2,7 @@
 //! small view-model, so it can be tested with `egui_kittest` without a window.
 #![forbid(unsafe_code)]
 
+pub mod history;
 pub mod login;
 pub mod overlay;
 pub mod ptz;

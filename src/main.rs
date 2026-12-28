@@ -12,6 +12,7 @@ use ezviz_live::backend::mock::{MockBackend, MockScript};
 use ezviz_live::backend::{Backend, Wake};
 use ezviz_live::cli::{self, CliError};
 use ezviz_live::logging;
+use ezviz_live::notify::Notifier;
 use ezviz_live::paths::Paths;
 use ezviz_live::player::video::VideoPlayer;
 use ezviz_live::ui::theme;
@@ -119,10 +120,24 @@ fn main() -> eframe::Result {
             let backend: Box<dyn Backend> = if mock {
                 Box::new(MockBackend::new(MockScript::demo(), wake)?)
             } else {
-                Box::new(LiveBackend::new(token_file, wake)?)
+                Box::new(LiveBackend::new(token_file, captures_dir.clone(), wake)?)
             };
             let mut app = App::new(backend, has_token, Instant::now());
             app.set_captures_dir(captures_dir);
+            match Notifier::new() {
+                Ok(notifier) => {
+                    let ctx = cc.egui_ctx.clone();
+                    app.set_notifier(Box::new(move |title, body| {
+                        // Flashes the taskbar entry where there is no
+                        // notification service.
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Informational,
+                        ));
+                        notifier.show(title, body);
+                    }));
+                }
+                Err(error) => tracing::warn!(%error, "notifications disabled"),
+            }
             match ezviz_live::player::loader::load()
                 .map_err(|error| error.to_string())
                 .and_then(|lib| VideoPlayer::new(lib, cc).map_err(|error| error.to_string()))

@@ -36,6 +36,7 @@ fn camera() -> Channel {
         label: "Garasi  (AA1111111 ch1)".into(),
         online: true,
         encrypted: false,
+        armed: false,
     }
 }
 

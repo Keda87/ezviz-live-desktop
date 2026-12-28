@@ -28,9 +28,13 @@ fn create_use_drop_cycles_leave_no_threads_or_fds_behind() {
     };
 
     for n in 1..=50u64 {
-        let mut backend =
-            LiveBackend::with_config(dir.path().join("token.json"), wake.clone(), config.clone())
-                .unwrap();
+        let mut backend = LiveBackend::with_config(
+            dir.path().join("token.json"),
+            dir.path().to_owned(),
+            wake.clone(),
+            config.clone(),
+        )
+        .unwrap();
         let send = |backend: &mut LiveBackend, command| {
             backend.send(Request {
                 generation: Generation(n),

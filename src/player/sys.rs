@@ -104,6 +104,7 @@ pub type RenderUpdateFn = unsafe extern "C" fn(cb_ctx: *mut c_void);
 pub const MPV_FORMAT_NONE: c_int = 0;
 pub const MPV_FORMAT_STRING: c_int = 1;
 pub const MPV_FORMAT_FLAG: c_int = 3;
+pub const MPV_FORMAT_DOUBLE: c_int = 5;
 
 // mpv_event_id
 pub const MPV_EVENT_NONE: c_int = 0;

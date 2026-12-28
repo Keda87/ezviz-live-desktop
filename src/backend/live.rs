@@ -1,7 +1,6 @@
-//! The real backend: EZVIZ cloud over `ezvizapi`. Two owned worker threads,
-//! both joined on drop: a login worker (login, MFA) and a request worker
-//! (pagelist, PTZ). Streams arrive with M2; until then `StartStream` fails
-//! right away.
+//! The real backend: EZVIZ cloud over `ezvizapi`. Five owned worker threads,
+//! joined on drop: login (login, MFA), requests (pagelist, PTZ), stream, alarms
+//! (alarm list, pictures) and clips (SD card recordings).
 //!
 //! The token never leaves this module: it is saved with `save_token` (0600)
 //! and held in memory; no event, log line or `Debug` output carries it.
@@ -25,6 +24,12 @@ use super::{Backend, Wake};
 use crate::channels::parse_channels;
 use crate::state::{Command, Event, Generation, PtzAction, PtzCommand, Request, Response};
 
+mod alarms;
+mod clips;
+
+use alarms::AlarmWorker;
+use clips::ClipWorker;
+
 const LOGIN_QUEUE: usize = 8;
 const REQUEST_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 256;
@@ -39,6 +44,8 @@ const STREAM_QUEUE: usize = 16;
 const STREAM_POLL: Duration = Duration::from_millis(100);
 /// Pause before a failed PTZ STOP is sent again.
 const PTZ_STOP_RETRY: Duration = Duration::from_millis(200);
+/// One poll and one picture are in flight; the rest absorbs camera switches.
+const ALARM_QUEUE: usize = 8;
 const MFA_REJECTED: &str = "Kode MFA ditolak";
 
 /// Where the backend connects. The default is the real EZVIZ cloud; tests
@@ -641,6 +648,8 @@ pub struct LiveBackend {
     login_queue: Arc<RequestQueue>,
     request_queue: Arc<RequestQueue>,
     stream_queue: Arc<RequestQueue>,
+    alarm_queue: Arc<RequestQueue>,
+    clip_queue: Arc<RequestQueue>,
     events: Receiver<Response>,
     cancel: Arc<CancelToken>,
     cancelled: Arc<AtomicU64>,
@@ -648,18 +657,25 @@ pub struct LiveBackend {
 }
 
 impl LiveBackend {
-    /// Loads the token at `token_path` when the file exists.
-    pub fn new(token_path: PathBuf, wake: Wake) -> io::Result<Self> {
-        Self::with_config(token_path, wake, LiveConfig::default())
+    /// Loads the token at `token_path` when the file exists. Recordings are
+    /// saved in `clips_dir`.
+    pub fn new(token_path: PathBuf, clips_dir: PathBuf, wake: Wake) -> io::Result<Self> {
+        Self::with_config(token_path, clips_dir, wake, LiveConfig::default())
     }
 
-    pub fn with_config(token_path: PathBuf, wake: Wake, config: LiveConfig) -> io::Result<Self> {
-        Self::build(token_path, wake, config, None)
+    pub fn with_config(
+        token_path: PathBuf,
+        clips_dir: PathBuf,
+        wake: Wake,
+        config: LiveConfig,
+    ) -> io::Result<Self> {
+        Self::build(token_path, clips_dir, wake, config, None)
     }
 
     /// `starter` replaces the real stream start (tests).
     fn build(
         token_path: PathBuf,
+        clips_dir: PathBuf,
         wake: Wake,
         config: LiveConfig,
         starter: Option<Starter>,
@@ -676,6 +692,8 @@ impl LiveBackend {
         let login_queue = Arc::new(RequestQueue::new(LOGIN_QUEUE));
         let request_queue = Arc::new(RequestQueue::new(REQUEST_QUEUE));
         let stream_queue = Arc::new(RequestQueue::latest_stream_wins(STREAM_QUEUE));
+        let alarm_queue = Arc::new(RequestQueue::new(ALARM_QUEUE));
+        let clip_queue = Arc::new(RequestQueue::new(1));
         let (events_tx, events) = sync_channel(EVENT_QUEUE);
         let cancel = CancelToken::new();
         let cancelled = Arc::new(AtomicU64::new(u64::MAX));
@@ -699,6 +717,18 @@ impl LiveBackend {
             queue: request_queue.clone(),
             emitter: emitter.clone(),
         };
+        let alarms = AlarmWorker::new(
+            ClientSlot::new(config.clone(), token_path.clone(), session.clone()),
+            alarm_queue.clone(),
+            emitter.clone(),
+            !config.plain_http,
+        );
+        let clips = ClipWorker {
+            slot: ClientSlot::new(config.clone(), token_path.clone(), session.clone()),
+            queue: clip_queue.clone(),
+            emitter: emitter.clone(),
+            dir: clips_dir,
+        };
         let stream = StreamWorker {
             slot: ClientSlot::new(config, token_path, session),
             start: starter.unwrap_or_else(real_starter),
@@ -710,6 +740,8 @@ impl LiveBackend {
             login_queue,
             request_queue,
             stream_queue,
+            alarm_queue,
+            clip_queue,
             events,
             cancel,
             cancelled,
@@ -725,6 +757,12 @@ impl LiveBackend {
         backend
             .workers
             .push(Worker::spawn("live-stream", move || stream.run())?);
+        backend
+            .workers
+            .push(Worker::spawn("live-alarms", move || alarms.run())?);
+        backend
+            .workers
+            .push(Worker::spawn("live-clips", move || clips.run())?);
         Ok(backend)
     }
 }
@@ -739,6 +777,8 @@ impl Backend for LiveBackend {
                 &self.login_queue
             }
             Command::LoadChannels | Command::Ptz { .. } => &self.request_queue,
+            Command::LoadAlarms { .. } | Command::LoadAlarmImage { .. } => &self.alarm_queue,
+            Command::DownloadClip { .. } => &self.clip_queue,
             Command::StartStream { .. } | Command::StopStream => &self.stream_queue,
         };
         if !queue.push(request) {
@@ -757,6 +797,8 @@ impl Drop for LiveBackend {
         self.login_queue.close();
         self.request_queue.close();
         self.stream_queue.close();
+        self.alarm_queue.close();
+        self.clip_queue.close();
         // R1: blocking HTTP cannot be interrupted, so a worker that has not
         // finished after SHUTDOWN_GRACE is abandoned instead of freezing the
         // window close. It ends on its own once its call returns.

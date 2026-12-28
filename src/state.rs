@@ -2,13 +2,22 @@
 //! reducer. No GUI, no threads, no I/O; time is injected.
 #![forbid(unsafe_code)]
 
+mod alarms;
+
+pub use alarms::{AlarmWatch, POLL_INTERVAL};
+
+use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long a stream may stay in `Starting` before it is declared failed.
 pub const STARTUP_DEADLINE: Duration = Duration::from_secs(25);
 /// How long a [`Toast`] stays on screen.
 pub const TOAST_TIME: Duration = Duration::from_secs(5);
+/// Length of the recording downloaded for an alarm.
+pub const CLIP_SECONDS: u8 = 30;
 /// PTZ speed bounds and default (parity with the Python app).
 pub const SPEED_MIN: u8 = 1;
 pub const SPEED_MAX: u8 = 10;
@@ -34,6 +43,13 @@ pub mod text {
     pub const LOGIN_TITLE: &str = "Login EZVIZ";
     pub const LOGIN_FAILED_TITLE: &str = "Login gagal";
     pub const NOTICE_TITLE: &str = "EZVIZ";
+    pub const PLAYING_CLIP: &str = "Memutar rekaman.";
+    pub const CLIP_UNPLAYABLE: &str = "Rekaman tidak bisa dibuka. Unduh lagi.";
+    pub const DOWNLOAD_FAILED: &str = "Unduhan rekaman gagal. Lihat log.";
+    pub const CLIP_SAVED: &str = "Rekaman diunduh:";
+    pub const CLIP_INCOMPLETE: &str = "Rekaman diunduh, tetapi belum utuh:";
+    pub const BACK_TO_LIVE: &str = "Ke live";
+    pub const MOTION_DETECTED: &str = "Gerakan terdeteksi";
 }
 
 /// A string that must never reach logs: `Debug` is redacted.
@@ -70,6 +86,77 @@ pub struct Channel {
     pub label: String,
     pub online: bool,
     pub encrypted: bool,
+    /// Motion detection is armed, as last known.
+    pub armed: bool,
+}
+
+impl Channel {
+    /// Splits the label `Name  (SERIAL chN)` into the name and `SERIAL chN`.
+    pub fn label_parts(&self) -> (&str, &str) {
+        let label = self.label.as_str();
+        label
+            .rsplit_once("  (")
+            .map_or((label, ""), |(name, rest)| {
+                (name, rest.strip_suffix(')').unwrap_or(rest))
+            })
+    }
+}
+
+/// One alarm of the selected camera.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alarm {
+    pub id: String,
+    /// `YYYY-MM-DD HH:MM:SS`, so it sorts by time.
+    pub time: String,
+    /// Signed download link: whoever has it can read the picture (R7).
+    pub picture: Option<Secret>,
+}
+
+/// A downloaded recording (MPEG-PS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipFile {
+    pub path: PathBuf,
+    /// False when a part is missing or damaged. The camera may still have been
+    /// recording, so another download can bring more.
+    pub complete: bool,
+}
+
+/// The recording being downloaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Download {
+    /// Alarm id.
+    pub id: String,
+    pub since: Instant,
+}
+
+/// Position and length of the playing recording, in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipPosition {
+    pub at: u64,
+    pub length: u64,
+}
+
+/// Result of downloading the recording of an alarm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipStatus {
+    Ready(ClipFile),
+    Failed,
+}
+
+/// An alarm picture: a decoded thumbnail (RGBA8) and the file for the preview.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Picture {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Arc<[u8]>,
+    /// The decrypted image file at full size.
+    pub file: Arc<[u8]>,
+}
+
+impl fmt::Debug for Picture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Picture({}x{})", self.width, self.height)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +261,26 @@ pub enum Command {
         decrypt: bool,
     },
     StopStream,
+    LoadAlarms {
+        serial: String,
+        channel: u8,
+    },
+    LoadAlarmImage {
+        serial: String,
+        id: String,
+        url: Secret,
+    },
+    /// Saves the SD card footage from the time of an alarm to a file.
+    DownloadClip {
+        serial: String,
+        channel: u8,
+        /// Camera name, for the file name.
+        camera: String,
+        id: String,
+        /// Camera time, as [`Alarm::time`].
+        time: String,
+        encrypted: bool,
+    },
 }
 
 /// Results from the backend. The token never appears here: the live backend
@@ -186,9 +293,24 @@ pub enum Event {
     Channels(Vec<Channel>),
     ChannelsFailed(String),
     PtzFailed(String),
-    StreamReady { url: String },
+    StreamReady {
+        url: String,
+    },
     StreamFailed(String),
     StreamEnded,
+    /// Newest first.
+    Alarms(Vec<Alarm>),
+    AlarmsFailed(String),
+    /// `None`: the picture could not be downloaded or decrypted.
+    AlarmImage {
+        id: String,
+        picture: Option<Picture>,
+    },
+    /// `None`: the recording could not be downloaded or saved.
+    Clip {
+        id: String,
+        file: Option<ClipFile>,
+    },
 }
 
 /// A command plus the generation of the conversation it belongs to.
@@ -265,6 +387,13 @@ pub enum Intent {
     /// The window is closing.
     Close,
     DismissNotice,
+    /// The sidebar tab: the alarm history, or the camera list.
+    ShowHistory(bool),
+    /// Fetch the recording of an alarm, by alarm id.
+    DownloadClip(String),
+    PlayClip(String),
+    /// Jump in the playing recording, in milliseconds from its start.
+    Seek(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,6 +408,8 @@ pub enum Input {
         generation: Generation,
         event: CaptureEvent,
     },
+    /// Where the playing recording is, as reported by the player.
+    ClipPosition(ClipPosition),
     /// Time passed; the deadline check uses the `now` given to [`reduce`].
     Tick,
 }
@@ -287,11 +418,25 @@ pub enum Input {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     Send(Request),
-    PlayerLoad { generation: Generation, url: String },
+    PlayerLoad {
+        generation: Generation,
+        url: String,
+    },
     PlayerStop,
-    Screenshot { generation: Generation },
-    StartRecording { generation: Generation },
+    Screenshot {
+        generation: Generation,
+    },
+    StartRecording {
+        generation: Generation,
+    },
     StopRecording,
+    /// Tell the user even when the window is not looked at.
+    Notify {
+        title: String,
+        body: String,
+    },
+    /// Jump to this many milliseconds into the playing file.
+    PlayerSeek(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -354,6 +499,17 @@ pub struct AppState {
     pub toast: Option<Toast>,
     /// Ends with the stream at the latest.
     pub recording: Option<Recording>,
+    /// Alarms of the selected camera; follows the selection on `Tick`.
+    pub watch: Option<AlarmWatch>,
+    /// The history tab is selected.
+    pub history_open: bool,
+    /// Downloaded recordings, by alarm id.
+    pub clips: HashMap<String, ClipStatus>,
+    /// At most one at a time.
+    pub download: Option<Download>,
+    /// The running "stream" is the recording of this alarm.
+    pub playing_clip: Option<String>,
+    pub clip_position: Option<ClipPosition>,
     /// The running stream has shown its first picture.
     picture: bool,
     /// Why video cannot play (libmpv missing); disables Start.
@@ -388,6 +544,12 @@ impl AppState {
             notice: None,
             toast: None,
             recording: None,
+            watch: None,
+            history_open: false,
+            clips: HashMap::new(),
+            download: None,
+            playing_clip: None,
+            clip_position: None,
             picture: false,
             video_error: None,
             ptz_active: None,
@@ -408,9 +570,16 @@ impl AppState {
         self.stream != Stream::Idle
     }
 
+    /// Names the running stream or recording: each start gets a new one.
+    pub fn stream_generation(&self) -> Option<Generation> {
+        self.stream_gen
+    }
+
     /// Label of the Start/Stop button.
     pub fn toggle_label(&self) -> &'static str {
-        if self.stream_running() {
+        if self.playing_clip.is_some() {
+            text::BACK_TO_LIVE
+        } else if self.stream_running() {
             "Stop"
         } else {
             "Start"
@@ -454,7 +623,8 @@ impl AppState {
         let second = self
             .recording
             .map(|r| r.since + Duration::from_secs(r.seconds + 1));
-        [startup, toast, second].into_iter().flatten().min()
+        let poll = self.watch.as_ref().map(AlarmWatch::next_poll);
+        [startup, toast, second, poll].into_iter().flatten().min()
     }
 
     fn issue(&mut self) -> Generation {
@@ -492,6 +662,8 @@ impl AppState {
         }
         self.flush_ptz(fx);
         self.stream = Stream::Idle;
+        self.playing_clip = None;
+        self.clip_position = None;
         self.picture = false;
         if self.recording.take().is_some() {
             fx.push(Effect::StopRecording);
@@ -612,7 +784,10 @@ impl AppState {
             }
             Intent::SetSpeed(speed) => self.speed = speed.clamp(SPEED_MIN, SPEED_MAX),
             Intent::ToggleStream => {
-                if self.stream_running() {
+                if self.playing_clip.is_some() {
+                    self.end_stream(None, fx);
+                    self.start_stream(now, fx);
+                } else if self.stream_running() {
                     self.end_stream(None, fx);
                 } else {
                     self.start_stream(now, fx);
@@ -672,6 +847,18 @@ impl AppState {
                 self.end_stream(None, fx);
             }
             Intent::DismissNotice => self.notice = None,
+            Intent::ShowHistory(shown) => {
+                self.history_open = shown;
+                self.next_picture(now, fx);
+            }
+            Intent::DownloadClip(id) => self.download_clip(id, now, fx),
+            Intent::PlayClip(id) => self.play_clip(id, now, fx),
+            Intent::Seek(to) => {
+                if let Some(position) = &mut self.clip_position {
+                    position.at = to.min(position.length);
+                    fx.push(Effect::PlayerSeek(position.at));
+                }
+            }
         }
     }
 
@@ -707,7 +894,7 @@ impl AppState {
         }));
     }
 
-    fn on_response(&mut self, response: Response, fx: &mut Vec<Effect>) {
+    fn on_response(&mut self, response: Response, now: Instant, fx: &mut Vec<Effect>) {
         let Response { generation, event } = response;
         let current = |slot: Option<Generation>| slot == Some(generation);
         match event {
@@ -725,6 +912,8 @@ impl AppState {
                     // A new token means a new PTZ conversation: late errors
                     // of the previous one are stale.
                     self.ptz_gen = self.issue();
+                    self.clips.clear();
+                    self.download = None;
                     self.begin_channel_load(fx);
                 }
             }
@@ -789,6 +978,16 @@ impl AppState {
                     self.end_stream(Some(text::STREAM_STOPPED), fx);
                 }
             }
+            Event::Alarms(alarms) => self.on_alarms(generation, alarms, now, fx),
+            Event::AlarmsFailed(_) => self.on_alarms_failed(generation, now),
+            Event::AlarmImage { id, picture } => {
+                self.on_alarm_image(generation, id, picture, now, fx);
+            }
+            Event::Clip { id, file } => {
+                if generation == self.ptz_gen {
+                    self.on_clip(id, file, now);
+                }
+            }
         }
     }
 
@@ -798,6 +997,12 @@ impl AppState {
         }
         if event == PlayerEvent::PictureShown {
             self.picture = true;
+            return;
+        }
+        if let (PlayerEvent::EndFile { error: Some(_) }, Some(id)) = (&event, &self.playing_clip) {
+            // Moved, deleted or damaged: let the user download it again.
+            self.clips.remove(id);
+            self.end_stream(Some(text::CLIP_UNPLAYABLE), fx);
             return;
         }
         match (event, self.stream) {
@@ -847,6 +1052,7 @@ impl AppState {
     }
 
     fn on_tick(&mut self, now: Instant, fx: &mut Vec<Effect>) {
+        self.tick_alarms(now, fx);
         if let Stream::Starting { deadline } = self.stream
             && now >= deadline
         {
@@ -866,9 +1072,14 @@ pub fn reduce(state: &mut AppState, input: Input, now: Instant) -> Vec<Effect> {
     let mut fx = Vec::new();
     match input {
         Input::Intent(intent) => state.on_intent(intent, now, &mut fx),
-        Input::Backend(response) => state.on_response(response, &mut fx),
+        Input::Backend(response) => state.on_response(response, now, &mut fx),
         Input::Player { generation, event } => state.on_player(generation, event, &mut fx),
         Input::Capture { generation, event } => state.on_capture(generation, event, now),
+        Input::ClipPosition(position) => {
+            if state.playing_clip.is_some() {
+                state.clip_position = Some(position);
+            }
+        }
         Input::Tick => state.on_tick(now, &mut fx),
     }
     fx

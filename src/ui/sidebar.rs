@@ -13,6 +13,8 @@ use crate::state::{AppState, Channel, Intent};
 pub const TITLE: &str = "EZVIZ Live";
 pub const SECTION_CAMERAS: &str = "KAMERA";
 pub const SECTION_ACCOUNT: &str = "AKUN";
+pub const TAB_CAMERAS: &str = "Kamera";
+pub const TAB_HISTORY: &str = "Riwayat";
 pub const RELOGIN: &str = "Login ulang";
 pub const OFFLINE: &str = "offline";
 const ROW_HEIGHT: f32 = 48.0;
@@ -21,6 +23,9 @@ const ROW_HEIGHT: f32 = 48.0;
 pub struct SidebarView<'a> {
     pub channels: &'a [Channel],
     pub selected: Option<usize>,
+    /// `Some(history selected)` when the tabs are shown: the selected camera
+    /// has motion detection armed.
+    pub history_tab: Option<bool>,
 }
 
 impl<'a> SidebarView<'a> {
@@ -28,26 +33,35 @@ impl<'a> SidebarView<'a> {
         Self {
             channels: &state.channels,
             selected: state.selected,
+            history_tab: state
+                .selected_channel()
+                .is_some_and(|channel| channel.armed)
+                .then_some(state.history_open),
         }
     }
 }
 
-/// Splits `Name  (SERIAL chN)` into the name and `SERIAL chN`.
-pub fn split_label(label: &str) -> (&str, &str) {
-    label
-        .rsplit_once("  (")
-        .map_or((label, ""), |(name, rest)| {
-            (name, rest.strip_suffix(')').unwrap_or(rest))
-        })
-}
-
 /// Draws the sidebar contents and returns the intents of this frame.
-pub fn show(ui: &mut Ui, view: &SidebarView<'_>) -> Vec<Intent> {
+/// `history` draws the body of the history tab.
+pub fn show(ui: &mut Ui, view: &SidebarView<'_>, history: impl FnOnce(&mut Ui)) -> Vec<Intent> {
     let mut intents = Vec::new();
     ui.spacing_mut().item_spacing.y = 8.0;
     ui.label(theme::title(TITLE));
     ui.add_space(8.0);
-    ui.label(theme::section_label(SECTION_CAMERAS));
+    match view.history_tab {
+        Some(selected) => {
+            ui.horizontal(|ui| {
+                for (label, shown) in [(TAB_CAMERAS, false), (TAB_HISTORY, true)] {
+                    if ui.selectable_label(selected == shown, label).clicked() {
+                        intents.push(Intent::ShowHistory(shown));
+                    }
+                }
+            });
+        }
+        None => {
+            ui.label(theme::section_label(SECTION_CAMERAS));
+        }
+    }
 
     // The account group has a fixed height; the camera list takes the rest.
     Panel::bottom("sidebar_bottom")
@@ -62,6 +76,10 @@ pub fn show(ui: &mut Ui, view: &SidebarView<'_>) -> Vec<Intent> {
             }
         });
 
+    if view.history_tab == Some(true) {
+        history(ui);
+        return intents;
+    }
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -105,7 +123,7 @@ fn camera_row(ui: &mut Ui, channel: &Channel, selected: bool) -> Response {
     };
     painter.circle_filled(pos2(rect.left() + 16.0, rect.center().y), 4.0, dot);
 
-    let (name, detail) = split_label(&channel.label);
+    let (name, detail) = channel.label_parts();
     let detail = if channel.online {
         detail.to_owned()
     } else {

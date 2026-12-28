@@ -17,7 +17,7 @@ Tick ──────────────┘                              
 
 - `src/state.rs` is pure: no GUI, threads, I/O or clock reads. Time is passed in as `now`.
 - `src/app.rs` drains the backend and mpv in `logic`, draws in `ui`, and executes effects in order. Widgets return intents; they never change state directly.
-- `src/backend/`: `LiveBackend` owns three workers (login, requests, stream). Each of the last two has its own API client, so a slow stream start never delays PTZ.
+- `src/backend/`: `LiveBackend` owns five workers (login, requests, stream, alarms, clips). All but the login worker have their own API client, so a slow stream start or download never delays PTZ.
 - Video: `ezvizapi::StreamServer` serves the camera on a loopback URL. mpv plays it into an OpenGL texture that egui draws.
 
 ### Lifecycle rules
@@ -73,7 +73,7 @@ Use `--mock` for UI work. Without it, the app uses the saved token and real came
 ## Code Conventions & Common Patterns
 
 - **Unsafe:** modules outside `src/player/` declare `#![forbid(unsafe_code)]`; add it to new ones. Inside `src/player/`, every `unsafe` block needs a `// SAFETY:` comment, enforced by clippy.
-- **Concurrency:** plain threads, no async runtime. Use `RequestQueue`, `CancelToken` and `Emitter` from `src/backend/workers.rs`, and bounded `sync_channel`s. Never block the UI thread. Workers call `Wake` after queueing an event so the UI repaints.
+- **Concurrency:** plain threads, no async runtime. Use `RequestQueue`, `CancelToken` and `Emitter` from `src/backend/workers.rs`, and bounded `sync_channel`s. Never block the UI thread. Workers call `Wake` after queueing an event so the UI repaints. Do not call synchronous libmpv functions each frame, as they can deadlock the core with the render thread: observe properties and use `command_async`.
 - **Dependency injection:** `Backend` trait, `Wake`, `LiveConfig` (API host, plain HTTP) and `now: Instant`. Extend these rather than adding globals.
 - **Errors:** hand-written enums with `Display` (`MpvError`, `LoadError`), no `anyhow` or `thiserror`. Log with `tracing`; show the user a short status text.
 - **Secrets:** wrap them in `Secret` and call `expose()` only in the backend. Types that hold secrets get a manual, redacted `Debug`. The token stays inside `src/backend/live.rs`.
@@ -87,7 +87,7 @@ Do not "fix" these; they are deliberate:
 - libmpv is never unloaded (`ManuallyDrop` in `src/player/loader.rs`), because `dlclose` can segfault.
 - Without a GL context at exit, the render context and mpv core are leaked. Freeing them would be undefined behavior or block.
 - `init_numeric_locale()` runs in `main` before any thread exists.
-- `APP_OPTIONS` in `src/player/video.rs` sets `scale=bilinear` (avoids black frames on software GL) and caps the demuxer cache (saves about 200 MB).
+- `APP_OPTIONS` in `src/player/video.rs` sets `scale=bilinear` (avoids black frames on software GL), caps the demuxer cache (saves about 200 MB) and disables audio (opening it can hang the core under WSL).
 
 ## Important Files
 
@@ -95,6 +95,7 @@ Do not "fix" these; they are deliberate:
 - `src/app.rs`: `App::dispatch`, `logic`, `draw`, `on_exit`.
 - `src/state.rs`: `Intent`, `Command`, `Event`, `Effect`, `reduce`.
 - `src/backend/live.rs`: cloud workers, token rotation, stream sessions.
+- `src/state/alarms.rs`, `src/backend/live/alarms.rs`, `clips.rs`, `src/ui/history.rs`: motion alarms, their pictures and SD card recordings. The spec is `docs/superpowers/specs/2026-12-28-motion-detection-design.md`.
 - `src/player/video.rs`, `mpv.rs`, `gl.rs`: player facade, core handle, render target.
 - `src/capture.rs`: names and files of screenshots and recordings; `Mpv::screenshot` and `Mpv::start_recording` write them.
 - `src/cli.rs`, `src/paths.rs`: flags and data locations. A flag change also needs `USAGE`.

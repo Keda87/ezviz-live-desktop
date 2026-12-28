@@ -16,13 +16,20 @@ use crate::player::mpv::PlayerEvent as MpvEvent;
 use crate::player::video::VideoPlayer;
 use crate::screenshot;
 use crate::state::{
-    AppState, CaptureEvent, Effect, Event, Generation, Input, Intent, PlayerEvent, Response,
-    Session, Stream, reduce,
+    AppState, CaptureEvent, ClipPosition, Effect, Event, Generation, Input, Intent, PlayerEvent,
+    Response, Session, Stream, reduce,
 };
+use crate::ui::history::History;
 use crate::ui::login::{self, LoginForm};
 use crate::ui::overlay::Overlay;
 use crate::ui::sidebar::{self, SidebarView};
 use crate::ui::{theme, video};
+
+/// Shows a system notification: title and body. Must not block.
+pub type Notify = Box<dyn Fn(String, String)>;
+
+/// How often the seek bar follows a playing recording.
+const POSITION_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Frames rendered before a screenshot is requested, so layout has settled.
 const SCREENSHOT_MIN_FRAMES: u32 = 8;
@@ -95,6 +102,8 @@ pub struct App {
     mock_source: Option<String>,
     player_generation: Option<Generation>,
     captures: Captures,
+    notifier: Option<Notify>,
+    history: History,
     buffering: Debounce,
     video_rect: Option<egui::Rect>,
 }
@@ -114,6 +123,8 @@ impl App {
             mock_source: None,
             player_generation: None,
             captures: Captures::default(),
+            notifier: None,
+            history: History::default(),
             buffering: Debounce::default(),
             video_rect: None,
         };
@@ -125,6 +136,11 @@ impl App {
     pub fn set_player(&mut self, player: VideoPlayer, mock_source: Option<String>) {
         self.player = Some(player);
         self.mock_source = mock_source;
+    }
+
+    /// Without this call new motion is only shown in the window.
+    pub fn set_notifier(&mut self, notifier: Notify) {
+        self.notifier = Some(notifier);
     }
 
     /// Without this call every screenshot and recording fails.
@@ -165,7 +181,7 @@ impl App {
     pub fn dispatch(&mut self, input: Input, now: Instant) {
         let mut queue = VecDeque::from([input]);
         while let Some(input) = queue.pop_front() {
-            let was_running = self.state.stream_running();
+            let stream = self.state.stream_generation();
             let was_held = self.state.ptz_held();
             let released = matches!(input, Input::Intent(Intent::PtzRelease));
             let focus_lost = matches!(input, Input::Intent(Intent::FocusLost));
@@ -174,13 +190,11 @@ impl App {
             if focus_lost || (was_held && !released && !self.state.ptz_held()) {
                 self.overlay.pad.cancel();
             }
-            if !was_running
-                && self.state.stream_running()
+            if self.state.stream_running()
+                && self.state.stream_generation() != stream
                 && let Some(channel) = self.state.selected_channel()
             {
-                sidebar::split_label(&channel.label)
-                    .0
-                    .clone_into(&mut self.live_name);
+                channel.label_parts().0.clone_into(&mut self.live_name);
             }
             for effect in effects {
                 match effect {
@@ -212,6 +226,16 @@ impl App {
                                     error: Some(error.to_string()),
                                 },
                             });
+                        }
+                    }
+                    Effect::PlayerSeek(to) => {
+                        if let Some(player) = &self.player {
+                            player.seek(to as f64 / 1000.0);
+                        }
+                    }
+                    Effect::Notify { title, body } => {
+                        if let Some(notify) = &self.notifier {
+                            notify(title, body);
                         }
                     }
                     Effect::PlayerStop => {
@@ -370,6 +394,7 @@ impl App {
             self.dispatch(Input::Backend(response), now);
         }
         self.poll_player(now);
+        self.poll_position(ctx, now);
         self.check_recording(ctx, now);
         if let Some(wait) = self.buffering.wait(now) {
             ctx.request_repaint_after(wait);
@@ -418,6 +443,27 @@ impl App {
         }
     }
 
+    /// Feeds the seek bar while a recording plays.
+    fn poll_position(&mut self, ctx: &egui::Context, now: Instant) {
+        if self.state.playing_clip.is_none() {
+            return;
+        }
+        ctx.request_repaint_after(POSITION_INTERVAL);
+        // Until the file is loaded the player still reports the live stream.
+        if !matches!(self.state.stream, Stream::Playing | Stream::Buffering) {
+            return;
+        }
+        let Some((at, length)) = self.player.as_ref().and_then(VideoPlayer::position) else {
+            return;
+        };
+        let millis = |seconds: f64| (seconds.max(0.0) * 1000.0) as u64;
+        let position = ClipPosition {
+            at: millis(at),
+            length: millis(length),
+        };
+        self.dispatch(Input::ClipPosition(position), now);
+    }
+
     /// Paints the video into the rectangle that `draw` recorded.
     fn paint_video(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let (Some(rect), Some(player)) = (self.video_rect, self.player.as_mut()) else {
@@ -449,7 +495,9 @@ impl App {
                 )
                 .show(ui, |ui| {
                     let view = SidebarView::from_state(&self.state);
-                    intents.extend(sidebar::show(ui, &view));
+                    let history = &mut self.history;
+                    let state = &self.state;
+                    intents.extend(sidebar::show(ui, &view, |ui| history.show(ui, state)));
                 });
         }
         let video_rect = CentralPanel::default()
@@ -467,6 +515,7 @@ impl App {
             let step = login::step_of(&self.state.session);
             intents.extend(login::show(&ctx, &mut self.form, step));
         }
+        intents.extend(self.history.show_preview(&ctx, &self.state, now));
         if let Some(notice) = &self.state.notice {
             intents.extend(login::show_notice(&ctx, notice));
         }
@@ -536,6 +585,7 @@ fn log_failure(response: &Response) {
         Event::PtzFailed(message) => tracing::warn!(%message, "PTZ failed"),
         Event::StreamFailed(message) => tracing::warn!(%message, "stream failed"),
         Event::StreamEnded => tracing::warn!("stream ended"),
+        Event::AlarmsFailed(message) => tracing::warn!(%message, "loading alarms failed"),
         _ => {}
     }
 }

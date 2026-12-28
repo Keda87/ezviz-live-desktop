@@ -5,17 +5,23 @@
 
 use egui::{
     Align2, Area, ComboBox, Context, Event, Id, Order, Popup, Pos2, Rect, Response, RichText, Role,
-    Sense, Shape, Spinner, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
+    Sense, Shape, Slider, Spinner, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 use super::ptz::{self, Joystick};
 use super::theme;
-use crate::state::{AppState, Intent, SPEED_MAX, SPEED_MIN, Stream, text};
+use crate::state::{AppState, ClipPosition, Intent, SPEED_MAX, SPEED_MIN, Stream, text};
 
 pub const SPEED_LABEL: &str = "Kecepatan maks";
 pub const HIDE_SIDEBAR: &str = "Sembunyikan sidebar";
 pub const SHOW_SIDEBAR: &str = "Tampilkan sidebar";
 pub const LIVE: &str = "LIVE";
+pub const CLIP: &str = "REKAMAN";
+pub const REWIND: &str = "-5 dtk";
+pub const FORWARD: &str = "+5 dtk";
+pub const SEEK: &str = "Posisi rekaman";
+/// Milliseconds the rewind and forward buttons jump.
+const SEEK_STEP: u64 = 5000;
 pub const SCREENSHOT: &str = "Ambil screenshot";
 pub const RECORD: &str = "Rekam";
 pub const STOP_RECORDING: &str = "Berhenti merekam";
@@ -27,6 +33,8 @@ const ICON_SIZE: f32 = 44.0;
 const TOGGLE_SIZE: Vec2 = vec2(128.0, 48.0);
 /// Outer width of the speed panel.
 const SPEED_WIDTH: f32 = 112.0;
+/// Upper bound for the outer width of the seek bar.
+const SEEK_WIDTH: f32 = 360.0;
 
 /// Opacity of the floating controls after `idle` seconds without activity.
 /// They only fade during playback, never while a PTZ button is held or the
@@ -45,6 +53,8 @@ pub struct Overlay {
     last_activity: f64,
     /// Rectangles of the fading controls in the previous frame.
     controls: Vec<Rect>,
+    /// Where the user holds the seek slider, in milliseconds.
+    seeking: Option<u64>,
 }
 
 impl Default for Overlay {
@@ -54,6 +64,7 @@ impl Default for Overlay {
             sidebar_visible: true,
             last_activity: 0.0,
             controls: Vec::new(),
+            seeking: None,
         }
     }
 }
@@ -111,7 +122,9 @@ impl Overlay {
             let pos = pos2(toggle.right() + 8.0, top_left.y);
             let room = shot.left() - 8.0 - pos.x;
             let pill = float(ctx, "live_pill", Align2::LEFT_TOP, pos, opacity, |ui| {
-                live_pill(ui, live_name, buffering, room);
+                let clip = state.playing_clip.is_some();
+                let tag = if clip { CLIP } else { LIVE };
+                live_pill(ui, tag, live_name, buffering, room);
             });
             self.controls.extend([record, shot, pill]);
         }
@@ -164,6 +177,20 @@ impl Overlay {
             },
         );
         self.controls.extend([pad, speed, button]);
+        if let Some(position) = state.clip_position {
+            // Over the button, unless the speed panel needs the room.
+            let limit = speed.left() - 8.0;
+            let (pivot, x) = if bottom.x + SEEK_WIDTH / 2.0 > limit {
+                (Align2::RIGHT_BOTTOM, limit)
+            } else {
+                (Align2::CENTER_BOTTOM, bottom.x)
+            };
+            let above = pos2(x, bottom.y - TOGGLE_SIZE.y - 8.0);
+            let bar = float(ctx, "seek_bar", pivot, above, opacity, |ui| {
+                seek_bar(ui, position, &mut self.seeking, &mut intents);
+            });
+            self.controls.push(bar);
+        }
         intents
     }
 
@@ -332,8 +359,41 @@ fn toast(ctx: &Context, video: Rect, state: &AppState) {
         });
 }
 
+/// Rewind, slider and forward of the playing recording. While the user holds
+/// the slider, `seeking` keeps it there: if it followed the recording, every
+/// step would count as a change and jump back again.
+fn seek_bar(
+    ui: &mut Ui,
+    position: ClipPosition,
+    seeking: &mut Option<u64>,
+    intents: &mut Vec<Intent>,
+) {
+    theme::float_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if ui.button(REWIND).clicked() {
+                intents.push(Intent::Seek(position.at.saturating_sub(SEEK_STEP)));
+            }
+            let mut at = seeking.unwrap_or(position.at);
+            let slider = ui.add(Slider::new(&mut at, 0..=position.length).show_value(false));
+            slider.widget_info(|| WidgetInfo::slider(true, at as f64, SEEK));
+            if slider.changed() {
+                intents.push(Intent::Seek(at));
+            }
+            *seeking = slider.is_pointer_button_down_on().then_some(at);
+            if ui.button(FORWARD).clicked() {
+                intents.push(Intent::Seek(position.at + SEEK_STEP));
+            }
+            ui.label(format!(
+                "{} / {}",
+                clock(at / 1000),
+                clock(position.length / 1000)
+            ));
+        });
+    });
+}
+
 /// Shows which camera is live, at most `max_width` wide: a long name is cut.
-fn live_pill(ui: &mut Ui, name: &str, buffering: bool, max_width: f32) {
+fn live_pill(ui: &mut Ui, tag: &str, name: &str, buffering: bool, max_width: f32) {
     theme::float_frame().show(ui, |ui| {
         ui.set_height(ICON_SIZE - 20.0);
         ui.horizontal_centered(|ui| {
@@ -353,13 +413,13 @@ fn live_pill(ui: &mut Ui, name: &str, buffering: bool, max_width: f32) {
                         .layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT);
                 galley.size().x <= room
             };
-            let mut text = format!("{LIVE} · {name}{suffix}");
+            let mut text = format!("{tag} · {name}{suffix}");
             let mut short = name;
             while !fits(&text)
                 && let Some((end, _)) = short.char_indices().next_back()
             {
                 short = &short[..end];
-                text = format!("{LIVE} · {}…{suffix}", short.trim_end());
+                text = format!("{tag} · {}…{suffix}", short.trim_end());
             }
             ui.add(egui::Label::new(RichText::new(text).strong()).extend());
         });

@@ -100,6 +100,11 @@ pub fn parse_channels(page: &Value) -> Vec<Channel> {
             label: format!("{name}  ({serial} ch{channel})"),
             online: device.get("status").and_then(Value::as_i64) == Some(1),
             encrypted: is_encrypted(status, serial),
+            armed: status
+                .get(serial)
+                .and_then(|s| s.get("globalStatus"))
+                .and_then(Value::as_i64)
+                == Some(1),
         });
     }
     channels

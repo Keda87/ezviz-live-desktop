@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -14,8 +14,8 @@ use super::loader::Libmpv;
 use super::sys::{
     MPV_END_FILE_REASON_ERROR, MPV_END_FILE_REASON_REDIRECT, MPV_EVENT_COMMAND_REPLY,
     MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_LOG_MESSAGE, MPV_EVENT_NONE,
-    MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN, MPV_FORMAT_FLAG,
-    MpvEvent, MpvEventEndFile, MpvEventLogMessage, MpvEventProperty, MpvHandle,
+    MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN, MPV_FORMAT_DOUBLE,
+    MPV_FORMAT_FLAG, MpvEvent, MpvEventEndFile, MpvEventLogMessage, MpvEventProperty, MpvHandle,
 };
 
 /// Options applied before `mpv_initialize`. Caller options are applied after
@@ -50,6 +50,30 @@ const RECORDER_ERROR_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Id of asynchronous commands whose result nobody waits for.
 const UNREPORTED: u64 = u64::MAX;
+
+/// `time-pos` and `duration` as `f64` bits, kept by the event thread: asking
+/// the core from the render thread can deadlock it (render.h, "Threading").
+/// NaN while unavailable.
+struct Clock {
+    position: AtomicU64,
+    length: AtomicU64,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        let unknown = || AtomicU64::new(f64::NAN.to_bits());
+        Self {
+            position: unknown(),
+            length: unknown(),
+        }
+    }
+}
+
+impl Clock {
+    fn get(value: &AtomicU64) -> Option<f64> {
+        Some(f64::from_bits(value.load(Ordering::Relaxed))).filter(|v| v.is_finite())
+    }
+}
 
 /// What the application needs to know about playback.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +154,7 @@ pub struct Mpv {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     events: Receiver<PlayerEvent>,
+    clock: Arc<Clock>,
 }
 
 impl Mpv {
@@ -172,6 +197,14 @@ impl Mpv {
                 (api.observe_property)(handle.as_ptr(), 0, property.as_ptr(), MPV_FORMAT_FLAG)
             };
             check(&lib, "observe paused-for-cache", code)?;
+            for name in ["time-pos", "duration"] {
+                let property = c_string(name)?;
+                // SAFETY: valid, initialised handle and a NUL-terminated name.
+                let code = unsafe {
+                    (api.observe_property)(handle.as_ptr(), 0, property.as_ptr(), MPV_FORMAT_DOUBLE)
+                };
+                check(&lib, &format!("observe {name}"), code)?;
+            }
             // The only way to learn about write errors of a recording.
             let level = c_string("error")?;
             // SAFETY: valid, initialised handle and a NUL-terminated level.
@@ -186,12 +219,14 @@ impl Mpv {
 
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, events) = sync_channel(EVENT_QUEUE_CAPACITY);
+        let clock = Arc::new(Clock::default());
         let thread = {
             let (lib, stop) = (Arc::clone(&lib), Arc::clone(&stop));
             let handle = SendHandle(handle.as_ptr());
+            let clock = Arc::clone(&clock);
             std::thread::Builder::new()
                 .name("mpv-events".into())
-                .spawn(move || event_loop(&lib, handle, &stop, &tx, &on_event))
+                .spawn(move || event_loop(&lib, handle, &stop, &tx, &clock, &on_event))
         };
         let thread = match thread {
             Ok(thread) => thread,
@@ -207,6 +242,7 @@ impl Mpv {
             stop,
             thread: Some(thread),
             events,
+            clock,
         })
     }
 
@@ -259,10 +295,7 @@ impl Mpv {
     /// The file starts up to [`RECORDING_LEAD`] seconds and one group of
     /// pictures in the past, as far as the back buffer reaches.
     pub fn start_recording(&self, id: u64, path: &Path) -> Result<(), MpvError> {
-        let position = self
-            .property("time-pos")
-            .and_then(|value| value.parse::<f64>().ok())
-            .unwrap_or(0.0);
+        let position = Clock::get(&self.clock.position).unwrap_or(0.0);
         let start = format!("{:.3}", (position - RECORDING_LEAD).max(0.0));
         self.command_async(id, &["dump-cache", &start, "no", path_str(path)?])
     }
@@ -273,22 +306,25 @@ impl Mpv {
         self.command_async(UNREPORTED, &["dump-cache", "no", "no", ""])
     }
 
-    /// The current value of a property, `None` while it is unavailable.
-    fn property(&self, name: &str) -> Option<String> {
-        let name = c_string(name).ok()?;
-        let api = self.lib.api();
-        // SAFETY: valid, initialised handle and a NUL-terminated name.
-        let value = unsafe { (api.get_property_string)(self.handle.as_ptr(), name.as_ptr()) };
-        if value.is_null() {
-            return None;
-        }
-        // SAFETY: a non-null result is a NUL-terminated string that we own.
-        let text = unsafe { CStr::from_ptr(value) }
-            .to_string_lossy()
-            .into_owned();
-        // SAFETY: allocated by libmpv, freed exactly once and not used after.
-        unsafe { (api.free)(value.cast()) };
-        Some(text)
+    /// Position and length of the file, in seconds, as last reported.
+    pub fn position(&self) -> Option<(f64, f64)> {
+        Some((
+            Clock::get(&self.clock.position)?,
+            Clock::get(&self.clock.length)?,
+        ))
+    }
+
+    /// Jumps to `seconds` and plays on. Does not wait for the core, so it is
+    /// safe on the render thread.
+    pub fn seek(&self, seconds: f64) -> Result<(), MpvError> {
+        let seconds = format!("{seconds:.3}");
+        self.command_async(UNREPORTED, &["seek", &seconds, "absolute+exact"])?;
+        self.resume()
+    }
+
+    /// Ends a pause; `keep-open` sets one at the end of a file.
+    pub fn resume(&self) -> Result<(), MpvError> {
+        self.command_async(UNREPORTED, &["set", "pause", "no"])
     }
 
     /// Queues a command; [`PlayerEvent::CommandDone`] with `id` reports its result.
@@ -359,6 +395,7 @@ fn event_loop(
     handle: SendHandle,
     stop: &AtomicBool,
     tx: &SyncSender<PlayerEvent>,
+    clock: &Clock,
     on_event: &dyn Fn(),
 ) {
     let api = lib.api();
@@ -387,7 +424,10 @@ fn event_loop(
                 error: (event.error < 0).then(|| error_message(lib, event.error)),
             }),
             MPV_EVENT_END_FILE => end_file_event(lib, event),
-            MPV_EVENT_PROPERTY_CHANGE => buffering_event(event),
+            MPV_EVENT_PROPERTY_CHANGE => {
+                update_clock(clock, event);
+                buffering_event(event)
+            }
             _ => None,
         };
         let shutdown = event.event_id == MPV_EVENT_SHUTDOWN;
@@ -435,6 +475,31 @@ fn recorder_error_event(event: &MpvEvent) -> Option<PlayerEvent> {
     }
     tracing::warn!(error = %text.to_string_lossy().trim_end(), "mpv recorder");
     Some(PlayerEvent::RecorderError)
+}
+
+fn update_clock(clock: &Clock, event: &MpvEvent) {
+    if event.data.is_null() {
+        return;
+    }
+    // SAFETY: for MPV_EVENT_PROPERTY_CHANGE `data` points to an
+    // `mpv_event_property` owned by libmpv.
+    let property = unsafe { &*(event.data as *const MpvEventProperty) };
+    if property.name.is_null() {
+        return;
+    }
+    // SAFETY: `name` is a NUL-terminated string owned by libmpv.
+    let target = match unsafe { CStr::from_ptr(property.name) }.to_bytes() {
+        b"time-pos" => &clock.position,
+        b"duration" => &clock.length,
+        _ => return,
+    };
+    let value = if property.format == MPV_FORMAT_DOUBLE && !property.data.is_null() {
+        // SAFETY: with format MPV_FORMAT_DOUBLE, `data` points to a double.
+        unsafe { *(property.data as *const f64) }
+    } else {
+        f64::NAN
+    };
+    target.store(value.to_bits(), Ordering::Relaxed);
 }
 
 fn buffering_event(event: &MpvEvent) -> Option<PlayerEvent> {
