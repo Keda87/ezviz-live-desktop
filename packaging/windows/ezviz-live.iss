@@ -25,6 +25,12 @@ Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
+Source: "icon.png"; DestDir: "{app}"; Flags: ignoreversion
+
+[Registry]
+; The sender of notifications, see src/notify.rs.
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Keda87.EzvizLive"; ValueType: string; ValueName: "DisplayName"; ValueData: "EZVIZ Live"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Keda87.EzvizLive"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\icon.png"
 
 [Icons]
 Name: "{autoprograms}\EZVIZ Live"; Filename: "{app}\ezviz-live.exe"

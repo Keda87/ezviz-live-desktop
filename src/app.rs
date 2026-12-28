@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::error::Error;
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use egui::{CentralPanel, Frame, Margin, Panel, ViewportCommand};
@@ -103,6 +104,8 @@ pub struct App {
     player_generation: Option<Generation>,
     captures: Captures,
     notifier: Option<Notify>,
+    /// A message for each notification the user clicked.
+    clicks: Option<Receiver<()>>,
     history: History,
     buffering: Debounce,
     video_rect: Option<egui::Rect>,
@@ -124,6 +127,7 @@ impl App {
             player_generation: None,
             captures: Captures::default(),
             notifier: None,
+            clicks: None,
             history: History::default(),
             buffering: Debounce::default(),
             video_rect: None,
@@ -141,6 +145,11 @@ impl App {
     /// Without this call new motion is only shown in the window.
     pub fn set_notifier(&mut self, notifier: Notify) {
         self.notifier = Some(notifier);
+    }
+
+    /// Each message brings the window to the front with the alarm history.
+    pub fn set_notification_clicks(&mut self, clicks: Receiver<()>) {
+        self.clicks = Some(clicks);
     }
 
     /// Without this call every screenshot and recording fails.
@@ -387,6 +396,14 @@ impl App {
             self.dispatch(Input::Intent(Intent::FocusLost), now);
         }
         self.focused = focused;
+
+        if self.clicks.as_ref().is_some_and(|c| c.try_recv().is_ok()) {
+            tracing::info!("notification clicked");
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            self.overlay.sidebar_visible = true;
+            self.dispatch(Input::Intent(Intent::ShowHistory(true)), now);
+        }
 
         let responses = self.backend.as_mut().map(|b| b.poll()).unwrap_or_default();
         for response in responses {

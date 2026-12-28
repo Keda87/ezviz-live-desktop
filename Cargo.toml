@@ -28,12 +28,18 @@ ureq = "3"
 aes = "0.9"
 md-5 = "0.10"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
-notify-rust = "4"
 # Local time in the names of screenshots and recordings.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(not(windows))'.dependencies]
+notify-rust = "4"
+
+# notify-rust uses it too, but only reports a click to a waiting thread.
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.8"
 
 # Icon and version information of the Windows executable.
 [build-dependencies]

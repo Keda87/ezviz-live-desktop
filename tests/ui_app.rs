@@ -425,6 +425,19 @@ fn the_seek_bar_keeps_clear_of_the_speed_panel() {
 }
 
 #[test]
+fn clicking_a_notification_opens_the_history_even_with_a_hidden_sidebar() {
+    let mut harness = ready_harness();
+    settle(&mut harness, has_alarms);
+    let (click, clicks) = std::sync::mpsc::sync_channel(1);
+    harness.state_mut().set_notification_clicks(clicks);
+    harness.get_by_label("Sembunyikan sidebar").click();
+    harness.run();
+    click.send(()).unwrap();
+    settle(&mut harness, |app| app.state().history_open);
+    harness.get_by_label("Perbesar gambar 2026-01-01 08:02:00");
+}
+
+#[test]
 fn an_open_preview_shows_the_picture_once_it_arrives() {
     let mut harness = ready_harness();
     settle(&mut harness, has_alarms);

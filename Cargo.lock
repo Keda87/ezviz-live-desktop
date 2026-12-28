@@ -956,6 +956,7 @@ dependencies = [
  "notify-rust",
  "png",
  "serde_json",
+ "tauri-winrt-notification",
  "tempfile",
  "tracing",
  "tracing-subscriber",

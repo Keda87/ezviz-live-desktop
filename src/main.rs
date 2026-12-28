@@ -124,8 +124,16 @@ fn main() -> eframe::Result {
             };
             let mut app = App::new(backend, has_token, Instant::now());
             app.set_captures_dir(captures_dir);
-            match Notifier::new() {
+            // One waiting click is enough, they all do the same.
+            let (clicked, clicks) = std::sync::mpsc::sync_channel(1);
+            let ctx = cc.egui_ctx.clone();
+            let on_click = Arc::new(move || {
+                let _ = clicked.try_send(());
+                ctx.request_repaint();
+            });
+            match Notifier::new(on_click) {
                 Ok(notifier) => {
+                    app.set_notification_clicks(clicks);
                     let ctx = cc.egui_ctx.clone();
                     app.set_notifier(Box::new(move |title, body| {
                         // Flashes the taskbar entry where there is no
