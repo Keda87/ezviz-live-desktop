@@ -202,6 +202,49 @@ fn clip(path: &std::path::Path, args: &[&str]) -> Option<()> {
 }
 
 #[test]
+fn a_raw_live_stream_buffers_only_when_the_camera_really_stalls() {
+    use std::io::{Read, Write};
+
+    let test = "a_raw_live_stream_buffers_only_when_the_camera_really_stalls";
+    let Some(lib) = library(test) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("clip.h264");
+    if clip(&source, &["-f", "h264"]).is_none() {
+        eprintln!("SKIPPED {test}: ffmpeg with libx264 is not available");
+        return;
+    }
+    let data = std::fs::read(source).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/live.h264", listener.local_addr().unwrap());
+    // Arrives a little at a time like a camera, with one long pause.
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0; 4096]);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+        for (i, part) in data.chunks(data.len().div_ceil(50)).enumerate() {
+            std::thread::sleep(Duration::from_millis(if i == 30 { 3000 } else { 60 }));
+            if stream.write_all(part).is_err() {
+                return;
+            }
+        }
+    });
+    let mpv = headless(&lib, &[("keep-open", "no")]);
+    mpv.load_url(&url).unwrap();
+    let events = collect_until(&mpv, is_end_file);
+    server.join().unwrap();
+    let buffering: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, PlayerEvent::Buffering(_)))
+        // The initial value of `paused-for-cache`.
+        .skip_while(|e| **e == PlayerEvent::Buffering(false))
+        .collect();
+    let expected = [PlayerEvent::Buffering(true), PlayerEvent::Buffering(false)];
+    assert_eq!(buffering, expected.iter().collect::<Vec<_>>());
+}
+
+#[test]
 fn recordings_of_every_served_format_can_be_played() {
     let test = "recordings_of_every_served_format_can_be_played";
     let Some(lib) = library(test) else {

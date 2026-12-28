@@ -51,12 +51,17 @@ const RECORDER_ERROR_INTERVAL: Duration = Duration::from_secs(1);
 /// Id of asynchronous commands whose result nobody waits for.
 const UNREPORTED: u64 = u64::MAX;
 
+/// A raw live stream without a new picture for this long counts as buffering.
+const STALL: Duration = Duration::from_secs(1);
+
 /// `time-pos` and `duration` as `f64` bits, kept by the event thread: asking
 /// the core from the render thread can deadlock it (render.h, "Threading").
 /// NaN while unavailable.
 struct Clock {
     position: AtomicU64,
     length: AtomicU64,
+    /// The file is a raw live stream, see [`url_options`].
+    raw: AtomicBool,
 }
 
 impl Default for Clock {
@@ -65,6 +70,7 @@ impl Default for Clock {
         Self {
             position: unknown(),
             length: unknown(),
+            raw: AtomicBool::new(false),
         }
     }
 }
@@ -264,7 +270,9 @@ impl Mpv {
     /// [`load`](Self::load)s `url` with the demuxer options it needs (see
     /// [`url_options`]). They apply to this file only.
     pub fn load_url(&self, url: &str) -> Result<(), MpvError> {
-        match url_options(url) {
+        let options = url_options(url);
+        self.clock.raw.store(options.is_some(), Ordering::Relaxed);
+        match options {
             Some(options) => self.command(&loadfile_args(self.lib.minor(), url, options)),
             None => self.load(url),
         }
@@ -399,14 +407,23 @@ fn event_loop(
     on_event: &dyn Fn(),
 ) {
     let api = lib.api();
+    let send = |event| {
+        if tx.try_send(event).is_ok() {
+            on_event();
+        } else {
+            tracing::warn!("player event queue full or closed; event dropped");
+        }
+    };
     let mut recorder_error: Option<Instant> = None;
+    let mut last_picture: Option<Instant> = None;
+    let mut stalled = false;
     while !stop.load(Ordering::Acquire) {
         // SAFETY: valid handle until `Mpv::drop` joins this thread; only this
         // thread calls `wait_event`, and the returned event stays valid until
         // the next `wait_event` call.
         let event = unsafe { &*(api.wait_event)(handle.0, WAIT_SLICE_SECONDS) };
         let translated = match event.event_id {
-            MPV_EVENT_NONE => continue,
+            MPV_EVENT_NONE => None,
             MPV_EVENT_SHUTDOWN => Some(PlayerEvent::Shutdown),
             MPV_EVENT_FILE_LOADED => Some(PlayerEvent::FileLoaded),
             MPV_EVENT_PLAYBACK_RESTART => Some(PlayerEvent::PlaybackRestart),
@@ -425,18 +442,23 @@ fn event_loop(
             }),
             MPV_EVENT_END_FILE => end_file_event(lib, event),
             MPV_EVENT_PROPERTY_CHANGE => {
-                update_clock(clock, event);
+                if let Some(position) = update_clock(clock, event) {
+                    last_picture = position.is_finite().then(Instant::now);
+                }
                 buffering_event(event)
             }
             _ => None,
         };
         let shutdown = event.event_id == MPV_EVENT_SHUTDOWN;
         if let Some(player_event) = translated {
-            if tx.try_send(player_event).is_ok() {
-                on_event();
-            } else {
-                tracing::warn!("player event queue full or closed; event dropped");
-            }
+            send(player_event);
+        }
+        // Raw streams play without `paused-for-cache`, see `url_options`.
+        let stalls = clock.raw.load(Ordering::Relaxed)
+            && last_picture.is_some_and(|shown| shown.elapsed() >= STALL);
+        if stalls != stalled {
+            stalled = stalls;
+            send(PlayerEvent::Buffering(stalled));
         }
         if shutdown {
             break;
@@ -477,21 +499,22 @@ fn recorder_error_event(event: &MpvEvent) -> Option<PlayerEvent> {
     Some(PlayerEvent::RecorderError)
 }
 
-fn update_clock(clock: &Clock, event: &MpvEvent) {
+/// Returns the new `time-pos` when it changed, NaN when it became unavailable.
+fn update_clock(clock: &Clock, event: &MpvEvent) -> Option<f64> {
     if event.data.is_null() {
-        return;
+        return None;
     }
     // SAFETY: for MPV_EVENT_PROPERTY_CHANGE `data` points to an
     // `mpv_event_property` owned by libmpv.
     let property = unsafe { &*(event.data as *const MpvEventProperty) };
     if property.name.is_null() {
-        return;
+        return None;
     }
     // SAFETY: `name` is a NUL-terminated string owned by libmpv.
     let target = match unsafe { CStr::from_ptr(property.name) }.to_bytes() {
         b"time-pos" => &clock.position,
         b"duration" => &clock.length,
-        _ => return,
+        _ => return None,
     };
     let value = if property.format == MPV_FORMAT_DOUBLE && !property.data.is_null() {
         // SAFETY: with format MPV_FORMAT_DOUBLE, `data` points to a double.
@@ -500,6 +523,7 @@ fn update_clock(clock: &Clock, event: &MpvEvent) {
         f64::NAN
     };
     target.store(value.to_bits(), Ordering::Relaxed);
+    std::ptr::eq(target, &clock.position).then_some(value)
 }
 
 fn buffering_event(event: &MpvEvent) -> Option<PlayerEvent> {
@@ -525,6 +549,8 @@ fn buffering_event(event: &MpvEvent) -> Option<PlayerEvent> {
 /// Per-file options for `url`. A raw Annex B stream (`.h264`, `.hevc`: no
 /// container, no timestamps) needs its format named and untimed playback. It
 /// is stamped with the time of arrival, or a recording of it is unreadable.
+/// With these stamps mpv sees an underrun whenever a picture is a little late,
+/// and by default pauses for a second to fill its cache: hence `cache-pause=no`.
 /// Every other URL plays with the defaults. These are not set as properties
 /// because `demuxer-lavf-format` cannot be reset: mpv up to at least 0.38
 /// takes an empty value for a format name and then fails every load.
@@ -533,10 +559,10 @@ fn url_options(url: &str) -> Option<&'static str> {
     let extension = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
     match extension.as_deref() {
         Some("h264") => Some(
-            "untimed=yes,demuxer-lavf-o=use_wallclock_as_timestamps=1,demuxer-lavf-format=h264",
+            "untimed=yes,cache-pause=no,demuxer-lavf-o=use_wallclock_as_timestamps=1,demuxer-lavf-format=h264",
         ),
         Some("hevc") => Some(
-            "untimed=yes,demuxer-lavf-o=use_wallclock_as_timestamps=1,demuxer-lavf-format=hevc",
+            "untimed=yes,cache-pause=no,demuxer-lavf-o=use_wallclock_as_timestamps=1,demuxer-lavf-format=hevc",
         ),
         _ => None,
     }
