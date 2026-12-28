@@ -966,9 +966,9 @@ dependencies = [
 
 [[package]]
 name = "ezvizapi"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a72de06573d3764f6fadedc3555bd90f0ef773ce663bbefc991d8b2307b71dde"
+checksum = "14e67f46b38c2f1d2d9caf9343b28d8bb26704e7b869fed34623d2d7217b4ae0"
 dependencies = [
  "aes",
  "base64 0.22.1",
