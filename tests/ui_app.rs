@@ -13,7 +13,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use ezviz_live::app::App;
 use ezviz_live::backend::Wake;
 use ezviz_live::backend::mock::{MockBackend, MockScript};
-use ezviz_live::state::{Input, Intent, Session, Stream};
+use ezviz_live::state::{Generation, Input, Intent, PlayerEvent, Session, Stream};
 use ezviz_live::ui::theme;
 
 fn app_harness(script: MockScript, has_token: bool, step_dt: f32) -> Harness<'static, App> {
@@ -285,6 +285,33 @@ fn cancelling_the_login_dialog_clears_the_typed_password() {
     harness.get_by_label("Batal").click();
     harness.run();
     assert!(harness.state().form().password.is_empty());
+}
+
+#[test]
+fn capture_buttons_wait_for_the_picture_and_report_failures() {
+    let mut harness = ready_harness();
+    assert!(harness.query_by_label("Rekam").is_none());
+    harness.get_by_label("Start").click();
+    settle(&mut harness, |a| a.state().stream == Stream::Playing);
+    for label in ["Rekam", "Ambil screenshot"] {
+        assert!(harness.get_by_label(label).accesskit_node().is_disabled());
+    }
+
+    // Without a player nothing can be captured, so both report a failure.
+    // Generation 2 loaded the channels, 3 is the stream.
+    let generation = Generation(3);
+    let event = PlayerEvent::PictureShown;
+    harness
+        .state_mut()
+        .dispatch(Input::Player { generation, event }, Instant::now());
+    harness.run();
+    harness.get_by_label("Ambil screenshot").click();
+    harness.run();
+    harness.get_by_label("Screenshot gagal. Lihat log.");
+    harness.get_by_label("Rekam").click();
+    harness.run();
+    harness.get_by_label("Rekaman gagal. Lihat log.");
+    assert!(harness.query_by_label("Berhenti merekam").is_none());
 }
 
 #[test]

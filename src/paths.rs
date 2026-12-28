@@ -6,7 +6,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use directories::ProjectDirs;
+use directories::{ProjectDirs, UserDirs};
 
 /// Marker file next to the executable that enables portable mode.
 pub const PORTABLE_MARKER: &str = "ezviz-live.portable";
@@ -58,6 +58,25 @@ impl Paths {
     /// e.g. `~/.local/share/ezviz-live` on Linux.
     pub fn platform_data_dir() -> Option<PathBuf> {
         ProjectDirs::from("", "", "ezviz-live").map(|dirs| dirs.data_dir().to_path_buf())
+    }
+
+    /// Where screenshots and recordings go: the user's `downloads` folder.
+    /// Portable mode keeps them with the rest of its data.
+    pub fn captures_dir(&self, downloads: Option<PathBuf>) -> PathBuf {
+        match downloads {
+            Some(dir) if !self.portable => dir,
+            _ => self.data_dir.join("captures"),
+        }
+    }
+
+    /// The user's downloads folder. Linux only knows one when `xdg-user-dirs`
+    /// is set up; `~/Downloads` is its usual name otherwise.
+    pub fn downloads_dir() -> Option<PathBuf> {
+        let dirs = UserDirs::new()?;
+        Some(match dirs.download_dir() {
+            Some(dir) => dir.to_path_buf(),
+            None => dirs.home_dir().join("Downloads"),
+        })
     }
 
     /// Creates the data and logs directories.

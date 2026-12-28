@@ -14,6 +14,8 @@ Unofficial desktop live viewer for EZVIZ cameras, for Windows, macOS and Linux.
 - Camera list with offline and encrypted markers.
 - Live H.264 and H.265 video that reconnects when the connection drops.
 - Virtual joystick to pan and tilt the camera (PTZ).
+- Screenshots (PNG) and recordings (MKV, original quality, no sound), saved in
+  your Downloads folder.
 
 There is no audio yet, and cameras that need a separate verification code are
 not supported. The interface is in Indonesian.

@@ -38,6 +38,21 @@ fn mpv_event_end_file_prefix_layout() {
 }
 
 #[test]
+fn mpv_event_log_message_layout() {
+    assert_eq!(
+        (
+            size_of::<MpvEventLogMessage>(),
+            align_of::<MpvEventLogMessage>()
+        ),
+        (32, 8)
+    );
+    assert_eq!(offset_of!(MpvEventLogMessage, prefix), 0);
+    assert_eq!(offset_of!(MpvEventLogMessage, level), 8);
+    assert_eq!(offset_of!(MpvEventLogMessage, text), 16);
+    assert_eq!(offset_of!(MpvEventLogMessage, log_level), 24);
+}
+
+#[test]
 fn mpv_render_param_layout() {
     assert_eq!(
         (size_of::<MpvRenderParam>(), align_of::<MpvRenderParam>()),
@@ -79,8 +94,11 @@ fn constants_match_the_headers() {
     assert_eq!(MPV_FORMAT_FLAG, 3);
     assert_eq!(MPV_EVENT_NONE, 0);
     assert_eq!(MPV_EVENT_SHUTDOWN, 1);
+    assert_eq!(MPV_EVENT_LOG_MESSAGE, 2);
+    assert_eq!(MPV_EVENT_COMMAND_REPLY, 5);
     assert_eq!(MPV_EVENT_END_FILE, 7);
     assert_eq!(MPV_EVENT_FILE_LOADED, 8);
+    assert_eq!(MPV_EVENT_PLAYBACK_RESTART, 21);
     assert_eq!(MPV_EVENT_PROPERTY_CHANGE, 22);
     assert_eq!(MPV_END_FILE_REASON_EOF, 0);
     assert_eq!(MPV_END_FILE_REASON_STOP, 2);
@@ -98,6 +116,6 @@ fn constants_match_the_headers() {
 
 #[test]
 fn api_table_has_exactly_the_specified_functions() {
-    assert_eq!(API_FUNCTION_COUNT, 17);
-    assert_eq!(size_of::<MpvApi>(), 17 * size_of::<usize>());
+    assert_eq!(API_FUNCTION_COUNT, 20);
+    assert_eq!(size_of::<MpvApi>(), 20 * size_of::<usize>());
 }

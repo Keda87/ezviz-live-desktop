@@ -1,10 +1,15 @@
 //! Widget-level UI tests: each building block runs alone in a kittest harness.
 
+use std::time::Instant;
+
 use egui::{Event, Modifiers, PointerButton, Pos2, Role, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
-use ezviz_live::state::{AppState, Channel, Intent, PtzDirection, Secret, Session, Stream, text};
+use ezviz_live::state::{
+    AppState, Channel, Effect, Input, Intent, PlayerEvent, PtzDirection, Request, Secret, Session,
+    Stream, reduce, text,
+};
 use ezviz_live::ui::login::{self, LoginForm, Step};
 use ezviz_live::ui::overlay::Overlay;
 use ezviz_live::ui::ptz::Joystick;
@@ -245,6 +250,7 @@ fn login_ulang_button_emits_relogin() {
 struct OverlayProbe {
     overlay: Overlay,
     state: AppState,
+    live_name: &'static str,
     intents: Vec<Intent>,
 }
 
@@ -255,6 +261,7 @@ fn overlay_harness() -> Harness<'static, OverlayProbe> {
     let probe = OverlayProbe {
         overlay: Overlay::default(),
         state,
+        live_name: "Garasi",
         intents: Vec::new(),
     };
     let mut harness = Harness::builder()
@@ -263,7 +270,7 @@ fn overlay_harness() -> Harness<'static, OverlayProbe> {
             |ui, p: &mut OverlayProbe| {
                 theme::apply(ui.ctx());
                 let video = ui.max_rect();
-                let intents = p.overlay.show(ui.ctx(), video, &p.state, "Garasi");
+                let intents = p.overlay.show(ui.ctx(), video, &p.state, p.live_name);
                 p.intents.extend(intents);
             },
             probe,
@@ -325,6 +332,52 @@ fn floating_controls_do_not_overlap_at_the_minimum_window_size() {
     let pad = harness.get_by_label("Joystick PTZ").rect();
     assert!(!start.intersects(speed), "{start:?} {speed:?}");
     assert!(!speed.intersects(pad), "{speed:?} {pad:?}");
+}
+
+/// Plays, shows a picture and records, through the real reducer.
+fn record(state: &mut AppState) {
+    let now = Instant::now();
+    state.selected = Some(0);
+    let fx = reduce(state, Input::Intent(Intent::ToggleStream), now);
+    let Some(Effect::Send(Request { generation, .. })) = fx.last() else {
+        panic!("no stream request: {fx:?}");
+    };
+    let generation = *generation;
+    for event in [PlayerEvent::FileLoaded, PlayerEvent::PictureShown] {
+        reduce(state, Input::Player { generation, event }, now);
+    }
+    reduce(state, Input::Intent(Intent::ToggleRecording), now);
+}
+
+#[test]
+fn a_long_camera_name_leaves_room_for_the_capture_buttons() {
+    let mut harness = overlay_harness();
+    record(&mut harness.state_mut().state);
+    harness.state_mut().state.stream = Stream::Buffering;
+    harness.state_mut().live_name =
+        "Halaman belakang dekat kolam renang dan garasi mobil sebelah timur rumah";
+    harness.run();
+    let pill = harness.get_by_label_contains("LIVE · Halaman");
+    let shot = harness.get_by_label("Ambil screenshot").rect();
+    let stop = harness.get_by_label("Berhenti merekam").rect();
+    assert!(
+        pill.rect().right() < shot.left(),
+        "{:?} {shot:?}",
+        pill.rect()
+    );
+    assert!(shot.right() < stop.left(), "{shot:?} {stop:?}");
+    harness.get_by_label_contains("… · Buffering...");
+}
+
+#[test]
+fn the_record_button_ends_a_running_recording() {
+    let mut harness = overlay_harness();
+    record(&mut harness.state_mut().state);
+    harness.run();
+    assert!(harness.query_by_label("Rekam").is_none());
+    harness.get_by_label("Berhenti merekam").click();
+    harness.run();
+    assert_eq!(harness.state().intents, vec![Intent::ToggleRecording]);
 }
 
 // ----------------------------------------------------------------- login

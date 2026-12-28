@@ -1,10 +1,12 @@
 use super::{loadfile_args, url_options};
 
-const RAW_H264: Option<&str> = Some("untimed=yes,demuxer-lavf-format=h264");
-const RAW_HEVC: Option<&str> = Some("untimed=yes,demuxer-lavf-format=hevc");
+const RAW_H264: Option<&str> =
+    Some("untimed=yes,demuxer-lavf-o=use_wallclock_as_timestamps=1,demuxer-lavf-format=h264");
+const RAW_HEVC: Option<&str> =
+    Some("untimed=yes,demuxer-lavf-o=use_wallclock_as_timestamps=1,demuxer-lavf-format=hevc");
 
 #[test]
-fn raw_annex_b_urls_get_untimed_and_their_format() {
+fn raw_annex_b_urls_get_untimed_arrival_times_and_their_format() {
     assert_eq!(url_options("http://127.0.0.1:5/tok.h264"), RAW_H264);
     assert_eq!(url_options("http://127.0.0.1:5/tok.hevc"), RAW_HEVC);
     assert_eq!(url_options("http://127.0.0.1:5/TOK.H264?x=1.ts"), RAW_H264);

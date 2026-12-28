@@ -91,6 +91,7 @@ fn main() -> eframe::Result {
     let screenshot = cli.screenshot.clone();
     let mock = cli.mock;
     let token_file = paths.token_file.clone();
+    let captures_dir = paths.captures_dir(Paths::downloads_dir());
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("EZVIZ Live")
@@ -121,6 +122,7 @@ fn main() -> eframe::Result {
                 Box::new(LiveBackend::new(token_file, wake)?)
             };
             let mut app = App::new(backend, has_token, Instant::now());
+            app.set_captures_dir(captures_dir);
             match ezviz_live::player::loader::load()
                 .map_err(|error| error.to_string())
                 .and_then(|lib| VideoPlayer::new(lib, cc).map_err(|error| error.to_string()))

@@ -49,6 +49,16 @@ pub struct MpvEventEndFile {
     pub error: c_int,
 }
 
+/// `mpv_event_log_message`, the payload of `MPV_EVENT_LOG_MESSAGE`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MpvEventLogMessage {
+    pub prefix: *const c_char,
+    pub level: *const c_char,
+    pub text: *const c_char,
+    pub log_level: c_int,
+}
+
 /// `mpv_render_param`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -98,8 +108,11 @@ pub const MPV_FORMAT_FLAG: c_int = 3;
 // mpv_event_id
 pub const MPV_EVENT_NONE: c_int = 0;
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;
+pub const MPV_EVENT_LOG_MESSAGE: c_int = 2;
+pub const MPV_EVENT_COMMAND_REPLY: c_int = 5;
 pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
+pub const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 pub const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
 
 // mpv_end_file_reason
@@ -122,7 +135,7 @@ pub const MPV_RENDER_API_TYPE_OPENGL: &CStr = c"opengl";
 /// `MPV_RENDER_UPDATE_FRAME`: bit of `mpv_render_context_update`'s result.
 pub const MPV_RENDER_UPDATE_FRAME: u64 = 1;
 
-/// Function pointers of the 17 libmpv functions the application calls.
+/// Function pointers of the 20 libmpv functions the application calls.
 ///
 /// The pointers are only valid while the library they were resolved from stays
 /// loaded; `loader::Libmpv` owns both together.
@@ -136,8 +149,11 @@ pub struct MpvApi {
         unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int,
     pub set_property_string:
         unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int,
+    pub get_property_string: unsafe extern "C" fn(*mut MpvHandle, *const c_char) -> *mut c_char,
     pub command: unsafe extern "C" fn(*mut MpvHandle, *const *const c_char) -> c_int,
+    pub command_async: unsafe extern "C" fn(*mut MpvHandle, u64, *const *const c_char) -> c_int,
     pub observe_property: unsafe extern "C" fn(*mut MpvHandle, u64, *const c_char, c_int) -> c_int,
+    pub request_log_messages: unsafe extern "C" fn(*mut MpvHandle, *const c_char) -> c_int,
     pub wait_event: unsafe extern "C" fn(*mut MpvHandle, f64) -> *mut MpvEvent,
     pub wakeup: unsafe extern "C" fn(*mut MpvHandle),
     pub free: unsafe extern "C" fn(*mut c_void),
@@ -156,7 +172,7 @@ pub struct MpvApi {
 }
 
 /// Number of function pointers in [`MpvApi`] (the spec's "libmpv loading" list).
-pub const API_FUNCTION_COUNT: usize = 17;
+pub const API_FUNCTION_COUNT: usize = 20;
 
 // Compile-time layout checks (LP64 and LLP64 agree on these numbers; the
 // values were measured with a C compiler against the mpv 2.x headers).
@@ -166,6 +182,7 @@ const _: () = {
     assert!(size_of::<MpvEvent>() == 24 && align_of::<MpvEvent>() == 8);
     assert!(size_of::<MpvEventProperty>() == 24 && align_of::<MpvEventProperty>() == 8);
     assert!(size_of::<MpvEventEndFile>() == 8 && align_of::<MpvEventEndFile>() == 4);
+    assert!(size_of::<MpvEventLogMessage>() == 32 && align_of::<MpvEventLogMessage>() == 8);
     assert!(size_of::<MpvRenderParam>() == 16 && align_of::<MpvRenderParam>() == 8);
     assert!(size_of::<MpvOpenglInitParams>() == 16 && align_of::<MpvOpenglInitParams>() == 8);
     assert!(size_of::<MpvOpenglFbo>() == 16 && align_of::<MpvOpenglFbo>() == 4);

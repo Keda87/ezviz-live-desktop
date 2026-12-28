@@ -4,6 +4,7 @@
 //! runs from `App::on_exit` with the GL context current, then the value drops.
 
 use std::error::Error;
+use std::path::Path;
 use std::sync::Arc;
 
 use super::gl::VideoRenderer;
@@ -13,12 +14,13 @@ use super::mpv::{Mpv, MpvError, PlayerEvent};
 /// Options the app always passes on top of [`super::mpv::DEFAULT_OPTIONS`].
 /// `scale=bilinear` avoids black frames on software GL (llvmpipe), see the S0
 /// findings. The demuxer limits cap memory: by default mpv keeps about 200 MiB
-/// of already played video for seeking back, which a live view never does.
+/// of already played video for seeking back. A live view never does that; the
+/// few seconds kept here let a recording start at a key frame.
 const APP_OPTIONS: [(&str, &str); 4] = [
     ("hwdec", "auto-safe"),
     ("scale", "bilinear"),
     ("demuxer-max-bytes", "16MiB"),
-    ("demuxer-max-back-bytes", "0"),
+    ("demuxer-max-back-bytes", "8MiB"),
 ];
 
 pub struct VideoPlayer {
@@ -44,14 +46,31 @@ impl VideoPlayer {
     }
 
     pub fn load(&self, url: &str) -> Result<(), MpvError> {
-        match &self.mpv {
-            Some(mpv) => mpv.load_url(url),
-            None => Err(MpvError::Api {
-                call: "loadfile".into(),
-                code: -1,
-                message: "player already shut down".into(),
-            }),
+        self.core()?.load_url(url)
+    }
+
+    /// See [`Mpv::screenshot`].
+    pub fn screenshot(&self, id: u64, path: &Path) -> Result<(), MpvError> {
+        self.core()?.screenshot(id, path)
+    }
+
+    /// See [`Mpv::start_recording`].
+    pub fn start_recording(&self, id: u64, path: &Path) -> Result<(), MpvError> {
+        self.core()?.start_recording(id, path)
+    }
+
+    pub fn stop_recording(&self) {
+        if let Err(error) = self.core().and_then(Mpv::stop_recording) {
+            tracing::warn!(%error, "cannot end the recording");
         }
+    }
+
+    fn core(&self) -> Result<&Mpv, MpvError> {
+        self.mpv.as_ref().ok_or_else(|| MpvError::Api {
+            call: "player".into(),
+            code: -1,
+            message: "already shut down".into(),
+        })
     }
 
     pub fn stop(&self) {

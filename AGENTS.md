@@ -96,6 +96,7 @@ Do not "fix" these; they are deliberate:
 - `src/state.rs`: `Intent`, `Command`, `Event`, `Effect`, `reduce`.
 - `src/backend/live.rs`: cloud workers, token rotation, stream sessions.
 - `src/player/video.rs`, `mpv.rs`, `gl.rs`: player facade, core handle, render target.
+- `src/capture.rs`: names and files of screenshots and recordings; `Mpv::screenshot` and `Mpv::start_recording` write them.
 - `src/cli.rs`, `src/paths.rs`: flags and data locations. A flag change also needs `USAGE`.
 - `Cargo.toml`: dependencies, RPM and deb metadata. A new library loaded with `dlopen` must be added to the RPM `requires` and the deb `depends`.
 

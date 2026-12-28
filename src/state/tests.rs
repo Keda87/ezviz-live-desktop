@@ -1032,3 +1032,136 @@ fn the_video_reason_stays_in_the_status_after_the_channel_list_loads() {
     rig.respond(generation, Event::Channels(sample_channels()));
     assert_eq!(rig.state.status, "libmpv tidak ditemukan");
 }
+
+// ----------------------------------------------------- screenshot, recording
+
+impl Rig {
+    /// Plays the first camera until its picture is visible.
+    fn watch(&mut self) -> Generation {
+        let generation = self.start_stream();
+        let url = "http://127.0.0.1:1/x.ps".to_owned();
+        self.respond(generation, Event::StreamReady { url });
+        self.player(generation, PlayerEvent::FileLoaded);
+        self.player(generation, PlayerEvent::PictureShown);
+        generation
+    }
+
+    fn capture(&mut self, generation: Generation, event: CaptureEvent) -> Vec<Effect> {
+        self.input(Input::Capture { generation, event })
+    }
+}
+
+#[test]
+fn capturing_needs_a_visible_picture() {
+    let mut rig = Rig::ready();
+    let capture = |rig: &mut Rig| {
+        let mut fx = rig.intent(Intent::TakeScreenshot);
+        fx.extend(rig.intent(Intent::ToggleRecording));
+        fx
+    };
+    assert!(capture(&mut rig).is_empty());
+    let generation = rig.start_stream();
+    let url = "http://127.0.0.1:1/x.ps".to_owned();
+    rig.respond(generation, Event::StreamReady { url });
+    rig.player(generation, PlayerEvent::FileLoaded);
+    assert!(capture(&mut rig).is_empty(), "no picture yet");
+
+    rig.player(generation, PlayerEvent::PictureShown);
+    assert_eq!(
+        capture(&mut rig),
+        vec![
+            Effect::Screenshot { generation },
+            Effect::StartRecording { generation }
+        ]
+    );
+    rig.intent(Intent::ToggleStream);
+    rig.start_stream();
+    assert!(!rig.state.capture_enabled(), "the next stream starts over");
+}
+
+#[test]
+fn every_way_to_end_the_stream_ends_the_recording_first() {
+    let endings: [fn(&mut Rig, Generation) -> Vec<Effect>; 5] = [
+        |rig, _| rig.intent(Intent::ToggleStream),
+        |rig, _| rig.intent(Intent::Relogin),
+        |rig, _| rig.intent(Intent::Close),
+        |rig, generation| rig.respond(generation, Event::StreamEnded),
+        |rig, generation| rig.player(generation, PlayerEvent::EndFile { error: None }),
+    ];
+    for end in endings {
+        let mut rig = Rig::ready();
+        let generation = rig.watch();
+        rig.intent(Intent::ToggleRecording);
+        let fx = end(&mut rig, generation);
+        let players: Vec<_> = fx
+            .iter()
+            .filter(|e| matches!(e, Effect::StopRecording | Effect::PlayerStop))
+            .collect();
+        assert_eq!(players, [&Effect::StopRecording, &Effect::PlayerStop]);
+        assert_eq!(rig.state.recording, None);
+    }
+}
+
+#[test]
+fn selecting_another_camera_keeps_recording_the_running_one() {
+    let mut rig = Rig::ready();
+    rig.watch();
+    rig.intent(Intent::ToggleRecording);
+    assert!(rig.intent(Intent::SelectChannel(1)).is_empty());
+    assert!(rig.state.recording.is_some());
+    assert_eq!(
+        rig.intent(Intent::ToggleRecording),
+        vec![Effect::StopRecording]
+    );
+}
+
+#[test]
+fn ticks_count_the_recording_seconds_and_wake_once_per_second() {
+    let mut rig = Rig::ready();
+    rig.watch();
+    let start = rig.now;
+    rig.intent(Intent::ToggleRecording);
+    assert_eq!(
+        rig.state.next_deadline(),
+        Some(start + Duration::from_secs(1))
+    );
+    rig.advance(Duration::from_millis(61_500));
+    rig.input(Input::Tick);
+    assert_eq!(rig.state.recording.unwrap().seconds, 61);
+    assert_eq!(
+        rig.state.next_deadline(),
+        Some(start + Duration::from_secs(62))
+    );
+}
+
+#[test]
+fn an_aborted_recording_ends_but_a_late_failure_spares_the_next_one() {
+    let mut rig = Rig::ready();
+    let generation = rig.watch();
+    rig.intent(Intent::ToggleRecording);
+    rig.capture(generation, CaptureEvent::RecordingAborted);
+    assert_eq!(rig.state.recording, None);
+    assert!(rig.state.toast.as_ref().unwrap().error);
+
+    rig.intent(Intent::ToggleRecording);
+    rig.intent(Intent::ToggleRecording);
+    rig.intent(Intent::ToggleRecording);
+    rig.capture(generation, CaptureEvent::RecordingFailed);
+    assert!(rig.state.recording.is_some());
+}
+
+#[test]
+fn the_result_is_shown_for_five_seconds_even_after_the_stream_ended() {
+    let mut rig = Rig::ready();
+    let generation = rig.watch();
+    rig.intent(Intent::ToggleStream);
+    rig.capture(generation, CaptureEvent::RecordingSaved("/v/a.mkv".into()));
+    let toast = rig.state.toast.clone().unwrap();
+    assert_eq!(toast.text, "Rekaman disimpan: /v/a.mkv");
+    assert!(!toast.error);
+    assert_eq!(rig.state.next_deadline(), Some(rig.now + TOAST_TIME));
+    rig.advance(TOAST_TIME);
+    rig.input(Input::Tick);
+    assert_eq!(rig.state.toast, None);
+    assert_eq!(rig.state.next_deadline(), None);
+}

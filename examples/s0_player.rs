@@ -173,6 +173,9 @@ impl App {
                 }
                 PlayerEvent::EndFile { error: None } => self.status = "ended".into(),
                 PlayerEvent::Shutdown => self.status = "mpv shut down".into(),
+                PlayerEvent::PlaybackRestart
+                | PlayerEvent::CommandDone { .. }
+                | PlayerEvent::RecorderError => {}
             }
         }
     }

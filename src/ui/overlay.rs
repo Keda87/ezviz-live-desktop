@@ -16,6 +16,9 @@ pub const SPEED_LABEL: &str = "Kecepatan maks";
 pub const HIDE_SIDEBAR: &str = "Sembunyikan sidebar";
 pub const SHOW_SIDEBAR: &str = "Tampilkan sidebar";
 pub const LIVE: &str = "LIVE";
+pub const SCREENSHOT: &str = "Ambil screenshot";
+pub const RECORD: &str = "Rekam";
+pub const STOP_RECORDING: &str = "Berhenti merekam";
 
 /// Seconds without pointer activity before the controls fade during playback.
 const IDLE_SECS: f64 = 3.0;
@@ -84,15 +87,37 @@ impl Overlay {
         );
         self.controls.push(toggle);
         if matches!(state.stream, Stream::Playing | Stream::Buffering) {
+            let enabled = state.capture_enabled();
+            let corner = pos2(video.right() - theme::MARGIN, top_left.y);
+            // Never fades while recording, so that nobody forgets about it.
+            let visible = if state.recording.is_some() {
+                1.0
+            } else {
+                opacity
+            };
+            let record = float(ctx, "record", Align2::RIGHT_TOP, corner, visible, |ui| {
+                let seconds = state.recording.map(|recording| recording.seconds);
+                if record_button(ui, seconds, enabled).clicked() {
+                    intents.push(Intent::ToggleRecording);
+                }
+            });
+            let pos = pos2(record.left() - 8.0, top_left.y);
+            let shot = float(ctx, "screenshot", Align2::RIGHT_TOP, pos, opacity, |ui| {
+                if screenshot_button(ui, enabled).clicked() {
+                    intents.push(Intent::TakeScreenshot);
+                }
+            });
             let buffering = state.stream == Stream::Buffering;
             let pos = pos2(toggle.right() + 8.0, top_left.y);
+            let room = shot.left() - 8.0 - pos.x;
             let pill = float(ctx, "live_pill", Align2::LEFT_TOP, pos, opacity, |ui| {
-                live_pill(ui, live_name, buffering);
+                live_pill(ui, live_name, buffering, room);
             });
-            self.controls.push(pill);
+            self.controls.extend([record, shot, pill]);
         }
 
         state_message(ctx, video, state);
+        toast(ctx, video, state);
 
         let corner = video.max - Vec2::splat(theme::MARGIN);
         let pad = float(
@@ -194,36 +219,149 @@ fn float(
         .rect
 }
 
-fn sidebar_button(ui: &mut Ui, visible: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(ICON_SIZE), Sense::click());
-    let name = if visible { HIDE_SIDEBAR } else { SHOW_SIDEBAR };
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+/// An empty button floating over the video; the caller paints its icon.
+fn icon_button(ui: &mut Ui, width: f32, name: &str, enabled: bool) -> (Rect, Response) {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, ICON_SIZE), sense);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
     let painter = ui.painter();
     let radius = f32::from(theme::CONTROL_RADIUS);
     painter.rect_filled(rect, radius, theme::FLOAT);
-    if response.hovered() {
+    if enabled && response.hovered() {
         painter.rect_filled(rect, radius, theme::BUTTON_HOVER);
     }
+    (rect, response.on_hover_text(name))
+}
+
+fn sidebar_button(ui: &mut Ui, visible: bool) -> Response {
+    let name = if visible { HIDE_SIDEBAR } else { SHOW_SIDEBAR };
+    let (rect, response) = icon_button(ui, ICON_SIZE, name, true);
+    let painter = ui.painter();
     let stroke = Stroke::new(1.6, theme::TEXT);
     let icon = Rect::from_center_size(rect.center(), vec2(20.0, 16.0));
     painter.rect_stroke(icon, 3.0, stroke, StrokeKind::Middle);
     let x = icon.left() + 7.0;
     painter.line_segment([pos2(x, icon.top()), pos2(x, icon.bottom())], stroke);
-    response.on_hover_text(name)
+    response
 }
 
-fn live_pill(ui: &mut Ui, name: &str, buffering: bool) {
+fn screenshot_button(ui: &mut Ui, enabled: bool) -> Response {
+    let (rect, response) = icon_button(ui, ICON_SIZE, SCREENSHOT, enabled);
+    let color = if enabled {
+        theme::TEXT
+    } else {
+        theme::DISABLED_TEXT
+    };
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.6, color);
+    let body = Rect::from_center_size(rect.center() + vec2(0.0, 1.5), vec2(22.0, 15.0));
+    painter.rect_stroke(body, 3.0, stroke, StrokeKind::Middle);
+    painter.circle_stroke(body.center(), 4.0, stroke);
+    let bump = Rect::from_center_size(pos2(body.center().x, body.top() - 1.5), vec2(8.0, 3.0));
+    painter.rect_filled(bump, 1.0, color);
+    response
+}
+
+/// A dot that starts a recording; while `seconds` counts, a square that ends
+/// it next to the time.
+fn record_button(ui: &mut Ui, seconds: Option<u64>, enabled: bool) -> Response {
+    let Some(seconds) = seconds else {
+        let (rect, response) = icon_button(ui, ICON_SIZE, RECORD, enabled);
+        let color = if enabled {
+            theme::LIVE
+        } else {
+            theme::DISABLED_TEXT
+        };
+        ui.painter().circle_filled(rect.center(), 8.0, color);
+        return response;
+    };
+    let font = egui::FontId::proportional(14.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(clock(seconds), font, theme::TEXT);
+    let width = 14.0 + 12.0 + 8.0 + galley.size().x + 14.0;
+    let (rect, response) = icon_button(ui, width, STOP_RECORDING, true);
+    let icon = Rect::from_min_size(
+        pos2(rect.left() + 14.0, rect.center().y - 6.0),
+        Vec2::splat(12.0),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(icon, 2.0, theme::LIVE);
+    let text = pos2(icon.right() + 8.0, rect.center().y - galley.size().y / 2.0);
+    painter.galley(text, galley, theme::TEXT);
+    response
+}
+
+/// `mm:ss`, or `h:mm:ss` from one hour on.
+fn clock(seconds: u64) -> String {
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+/// Result of a screenshot or a recording.
+fn toast(ctx: &Context, video: Rect, state: &AppState) {
+    let Some(toast) = &state.toast else {
+        return;
+    };
+    let color = if toast.error {
+        theme::ERROR
+    } else {
+        theme::TEXT
+    };
+    Area::new(Id::unique("toast"))
+        .order(Order::Middle)
+        .pivot(Align2::CENTER_TOP)
+        .fixed_pos(pos2(video.center().x, video.top() + 72.0))
+        .fade_in(false)
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.set_width((video.width() - 2.0 * theme::MARGIN).min(420.0));
+            ui.vertical_centered(|ui| {
+                theme::float_frame().show(ui, |ui| {
+                    ui.label(RichText::new(&toast.text).color(color));
+                });
+            });
+        });
+}
+
+/// Shows which camera is live, at most `max_width` wide: a long name is cut.
+fn live_pill(ui: &mut Ui, name: &str, buffering: bool, max_width: f32) {
     theme::float_frame().show(ui, |ui| {
         ui.set_height(ICON_SIZE - 20.0);
         ui.horizontal_centered(|ui| {
             let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 5.0, theme::LIVE);
-            let mut text = format!("{LIVE} · {name}");
-            if buffering {
-                text = format!("{text} · {}", text::BUFFERING);
+            let suffix = if buffering {
+                format!(" · {}", text::BUFFERING)
+            } else {
+                String::new()
+            };
+            // Frame margins and strokes, the dot and the gap after it.
+            let room = max_width - 22.0 - 10.0 - ui.spacing().item_spacing.x;
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let fits = |text: &str| {
+                let galley =
+                    ui.painter()
+                        .layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT);
+                galley.size().x <= room
+            };
+            let mut text = format!("{LIVE} · {name}{suffix}");
+            let mut short = name;
+            while !fits(&text)
+                && let Some((end, _)) = short.char_indices().next_back()
+            {
+                short = &short[..end];
+                text = format!("{LIVE} · {}…{suffix}", short.trim_end());
             }
-            let text = RichText::new(text).strong();
-            ui.add(egui::Label::new(text).extend());
+            ui.add(egui::Label::new(RichText::new(text).strong()).extend());
         });
     });
 }
@@ -296,6 +434,10 @@ fn state_message(ctx: &Context, video: Rect, state: &AppState) {
     // While live only unusual news (a PTZ failure) is worth covering video.
     let banner = matches!(state.stream, Stream::Playing | Stream::Buffering);
     if banner && matches!(status, text::PLAYING | text::BUFFERING) {
+        return;
+    }
+    // The toast takes the place of the banner for a moment.
+    if banner && state.toast.is_some() {
         return;
     }
     let width = (video.width() - 2.0 * theme::MARGIN).min(420.0);

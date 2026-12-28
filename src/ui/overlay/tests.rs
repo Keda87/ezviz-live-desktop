@@ -10,6 +10,13 @@ fn controls_stay_until_three_idle_seconds_then_fade_out() {
 }
 
 #[test]
+fn the_recording_time_gains_hours_when_needed() {
+    assert_eq!(clock(0), "00:00");
+    assert_eq!(clock(754), "12:34");
+    assert_eq!(clock(3 * 3600 + 5 * 60 + 9), "3:05:09");
+}
+
+#[test]
 fn controls_never_fade_when_not_playing_held_or_hovered() {
     for (playing, held, hovered) in [
         (false, false, false),

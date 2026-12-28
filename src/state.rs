@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 /// How long a stream may stay in `Starting` before it is declared failed.
 pub const STARTUP_DEADLINE: Duration = Duration::from_secs(25);
+/// How long a [`Toast`] stays on screen.
+pub const TOAST_TIME: Duration = Duration::from_secs(5);
 /// PTZ speed bounds and default (parity with the Python app).
 pub const SPEED_MIN: u8 = 1;
 pub const SPEED_MAX: u8 = 10;
@@ -24,6 +26,10 @@ pub mod text {
     pub const BUFFERING: &str = "Buffering...";
     pub const STREAM_STOPPED: &str = "Stream berhenti. Lihat log.";
     pub const STREAM_TIMEOUT: &str = "Stream timeout. Lihat log.";
+    pub const SCREENSHOT_SAVED: &str = "Screenshot disimpan:";
+    pub const SCREENSHOT_FAILED: &str = "Screenshot gagal. Lihat log.";
+    pub const RECORDING_SAVED: &str = "Rekaman disimpan:";
+    pub const RECORDING_FAILED: &str = "Rekaman gagal. Lihat log.";
     pub const LOGIN_FIELDS_REQUIRED: &str = "Email dan password harus diisi.";
     pub const LOGIN_TITLE: &str = "Login EZVIZ";
     pub const LOGIN_FAILED_TITLE: &str = "Login gagal";
@@ -203,8 +209,24 @@ pub struct Response {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlayerEvent {
     FileLoaded,
+    /// The first picture is visible.
+    PictureShown,
     Buffering(bool),
-    EndFile { error: Option<String> },
+    EndFile {
+        error: Option<String>,
+    },
+}
+
+/// Outcome of a [`Effect::Screenshot`] or a recording. Files are full paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureEvent {
+    ScreenshotSaved(String),
+    ScreenshotFailed,
+    RecordingSaved(String),
+    /// The running recording could not start or broke off.
+    RecordingAborted,
+    /// A recording that was already ended could not be saved.
+    RecordingFailed,
 }
 
 /// What the user did.
@@ -231,6 +253,8 @@ pub enum Intent {
     SetSpeed(u8),
     /// Start/Stop button or double-click on a row.
     ToggleStream,
+    TakeScreenshot,
+    ToggleRecording,
     /// The joystick asks for motion; replaces any motion already running.
     PtzDrive {
         direction: PtzDirection,
@@ -251,6 +275,10 @@ pub enum Input {
         generation: Generation,
         event: PlayerEvent,
     },
+    Capture {
+        generation: Generation,
+        event: CaptureEvent,
+    },
     /// Time passed; the deadline check uses the `now` given to [`reduce`].
     Tick,
 }
@@ -261,6 +289,9 @@ pub enum Effect {
     Send(Request),
     PlayerLoad { generation: Generation, url: String },
     PlayerStop,
+    Screenshot { generation: Generation },
+    StartRecording { generation: Generation },
+    StopRecording,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,6 +317,21 @@ pub struct Notice {
     pub text: String,
 }
 
+/// A short message that disappears by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toast {
+    pub text: String,
+    pub error: bool,
+    until: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Recording {
+    since: Instant,
+    /// Whole seconds since the start, updated by `Tick`.
+    pub seconds: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActivePtz {
     serial: String,
@@ -305,6 +351,11 @@ pub struct AppState {
     pub status: String,
     pub login_open: bool,
     pub notice: Option<Notice>,
+    pub toast: Option<Toast>,
+    /// Ends with the stream at the latest.
+    pub recording: Option<Recording>,
+    /// The running stream has shown its first picture.
+    picture: bool,
     /// Why video cannot play (libmpv missing); disables Start.
     video_error: Option<String>,
     ptz_active: Option<ActivePtz>,
@@ -335,6 +386,9 @@ impl AppState {
             status: text::LOADING_DEVICES.to_owned(),
             login_open: false,
             notice: None,
+            toast: None,
+            recording: None,
+            picture: false,
             video_error: None,
             ptz_active: None,
             resume_ready: false,
@@ -375,6 +429,11 @@ impl AppState {
         self.set_status(reason);
     }
 
+    /// Screenshots and recordings need a picture.
+    pub fn capture_enabled(&self) -> bool {
+        self.picture && matches!(self.stream, Stream::Playing | Stream::Buffering)
+    }
+
     /// PTZ buttons work only with a session and a selected camera.
     pub fn ptz_enabled(&self) -> bool {
         self.session == Session::Ready && self.selected_channel().is_some()
@@ -387,10 +446,15 @@ impl AppState {
 
     /// The instant at which `Tick` will change the state, if any.
     pub fn next_deadline(&self) -> Option<Instant> {
-        match self.stream {
+        let startup = match self.stream {
             Stream::Starting { deadline } => Some(deadline),
             _ => None,
-        }
+        };
+        let toast = self.toast.as_ref().map(|toast| toast.until);
+        let second = self
+            .recording
+            .map(|r| r.since + Duration::from_secs(r.seconds + 1));
+        [startup, toast, second].into_iter().flatten().min()
     }
 
     fn issue(&mut self) -> Generation {
@@ -428,6 +492,10 @@ impl AppState {
         }
         self.flush_ptz(fx);
         self.stream = Stream::Idle;
+        self.picture = false;
+        if self.recording.take().is_some() {
+            fx.push(Effect::StopRecording);
+        }
         fx.push(Effect::PlayerStop);
         if let Some(generation) = self.stream_gen.take() {
             fx.push(Effect::Send(Request {
@@ -548,6 +616,26 @@ impl AppState {
                     self.end_stream(None, fx);
                 } else {
                     self.start_stream(now, fx);
+                }
+            }
+            Intent::TakeScreenshot => {
+                if let Some(generation) = self.stream_gen
+                    && self.capture_enabled()
+                {
+                    fx.push(Effect::Screenshot { generation });
+                }
+            }
+            Intent::ToggleRecording => {
+                if self.recording.take().is_some() {
+                    fx.push(Effect::StopRecording);
+                } else if let Some(generation) = self.stream_gen
+                    && self.capture_enabled()
+                {
+                    self.recording = Some(Recording {
+                        since: now,
+                        seconds: 0,
+                    });
+                    fx.push(Effect::StartRecording { generation });
                 }
             }
             Intent::PtzDrive { direction, speed } => {
@@ -708,6 +796,10 @@ impl AppState {
         if self.stream_gen != Some(generation) {
             return;
         }
+        if event == PlayerEvent::PictureShown {
+            self.picture = true;
+            return;
+        }
         match (event, self.stream) {
             (PlayerEvent::FileLoaded, Stream::Starting { .. }) => {
                 self.stream = Stream::Playing;
@@ -729,11 +821,42 @@ impl AppState {
         }
     }
 
+    /// Results count even when their stream has ended: the file exists.
+    fn on_capture(&mut self, generation: Generation, event: CaptureEvent, now: Instant) {
+        let (text, error) = match event {
+            CaptureEvent::ScreenshotSaved(file) => {
+                (format!("{} {file}", text::SCREENSHOT_SAVED), false)
+            }
+            CaptureEvent::RecordingSaved(file) => {
+                (format!("{} {file}", text::RECORDING_SAVED), false)
+            }
+            CaptureEvent::ScreenshotFailed => (text::SCREENSHOT_FAILED.to_owned(), true),
+            CaptureEvent::RecordingFailed => (text::RECORDING_FAILED.to_owned(), true),
+            CaptureEvent::RecordingAborted => {
+                if self.stream_gen == Some(generation) {
+                    self.recording = None;
+                }
+                (text::RECORDING_FAILED.to_owned(), true)
+            }
+        };
+        self.toast = Some(Toast {
+            text,
+            error,
+            until: now + TOAST_TIME,
+        });
+    }
+
     fn on_tick(&mut self, now: Instant, fx: &mut Vec<Effect>) {
         if let Stream::Starting { deadline } = self.stream
             && now >= deadline
         {
             self.end_stream(Some(text::STREAM_TIMEOUT), fx);
+        }
+        if self.toast.as_ref().is_some_and(|toast| now >= toast.until) {
+            self.toast = None;
+        }
+        if let Some(recording) = &mut self.recording {
+            recording.seconds = now.saturating_duration_since(recording.since).as_secs();
         }
     }
 }
@@ -745,6 +868,7 @@ pub fn reduce(state: &mut AppState, input: Input, now: Instant) -> Vec<Effect> {
         Input::Intent(intent) => state.on_intent(intent, now, &mut fx),
         Input::Backend(response) => state.on_response(response, &mut fx),
         Input::Player { generation, event } => state.on_player(generation, event, &mut fx),
+        Input::Capture { generation, event } => state.on_capture(generation, event, now),
         Input::Tick => state.on_tick(now, &mut fx),
     }
     fx

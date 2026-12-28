@@ -104,6 +104,20 @@ fn ensure_dirs_creates_the_logs_directory_and_has_token_checks_the_file() {
 }
 
 #[test]
+fn captures_go_to_the_downloads_folder_unless_portable_or_missing() {
+    let exe = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let downloads = home.path().join("Unduhan");
+    let paths = Paths::resolve(false, None, exe.path(), platform(home.path()));
+    assert_eq!(paths.captures_dir(Some(downloads.clone())), downloads);
+    assert_eq!(paths.captures_dir(None), paths.data_dir.join("captures"));
+
+    let paths = Paths::resolve(true, None, exe.path(), platform(home.path()));
+    let dir = paths.captures_dir(Some(downloads));
+    assert_eq!(dir, paths.data_dir.join("captures"));
+}
+
+#[test]
 fn platform_data_dir_is_named_after_the_application() {
     if let Some(dir) = Paths::platform_data_dir() {
         assert!(dir.to_string_lossy().contains("ezviz-live"), "{dir:?}");

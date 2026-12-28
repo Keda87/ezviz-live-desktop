@@ -23,6 +23,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 png = "0.18.1"
 egui = { version = "0.38.1", default-features = false }
 ezvizapi = "0.2.0"
+# Local time in the names of screenshots and recordings.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

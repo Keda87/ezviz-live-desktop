@@ -2,18 +2,20 @@
 
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::loader::Libmpv;
 use super::sys::{
-    MPV_END_FILE_REASON_ERROR, MPV_END_FILE_REASON_REDIRECT, MPV_EVENT_END_FILE,
-    MPV_EVENT_FILE_LOADED, MPV_EVENT_NONE, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN,
-    MPV_FORMAT_FLAG, MpvEvent, MpvEventEndFile, MpvEventProperty, MpvHandle,
+    MPV_END_FILE_REASON_ERROR, MPV_END_FILE_REASON_REDIRECT, MPV_EVENT_COMMAND_REPLY,
+    MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_LOG_MESSAGE, MPV_EVENT_NONE,
+    MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN, MPV_FORMAT_FLAG,
+    MpvEvent, MpvEventEndFile, MpvEventLogMessage, MpvEventProperty, MpvHandle,
 };
 
 /// Options applied before `mpv_initialize`. Caller options are applied after
@@ -36,11 +38,31 @@ const EVENT_QUEUE_CAPACITY: usize = 64;
 /// earlier; the timeout only bounds the damage of a missed wake-up.
 const WAIT_SLICE_SECONDS: f64 = 0.5;
 
+/// Seconds of already played video a recording starts with. mpv can only begin
+/// at a key frame if the group of pictures after it is complete, so starting
+/// right now would leave the beginning of the file undecodable. Cameras send a
+/// key frame every 2 to 4 seconds.
+const RECORDING_LEAD: f64 = 5.0;
+
+/// Shortest time between two [`PlayerEvent::RecorderError`]s: a full disk makes
+/// every packet fail, which would flood the event queue.
+const RECORDER_ERROR_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Id of asynchronous commands whose result nobody waits for.
+const UNREPORTED: u64 = u64::MAX;
+
 /// What the application needs to know about playback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlayerEvent {
     /// The file or stream was opened and playback is starting.
     FileLoaded,
+    /// The first picture is on screen (also sent again after a seek).
+    PlaybackRestart,
+    /// The asynchronous command `id` finished.
+    CommandDone { id: u64, error: Option<String> },
+    /// Something could not be written to the recording. One packet may be
+    /// refused, or all from now on; the command itself still succeeds.
+    RecorderError,
     /// The `paused-for-cache` property changed.
     Buffering(bool),
     /// A file ended. `error` is set when libmpv reports a failure; end of
@@ -64,6 +86,8 @@ pub enum MpvError {
     },
     /// An argument contained an interior NUL byte.
     InvalidString(String),
+    /// A file path that is not valid Unicode; libmpv takes UTF-8 only.
+    InvalidPath(PathBuf),
     /// The event thread could not be spawned.
     Thread(String),
 }
@@ -78,6 +102,7 @@ impl fmt::Display for MpvError {
                 message,
             } => write!(f, "{call} failed: {message} ({code})"),
             MpvError::InvalidString(s) => write!(f, "string contains a NUL byte: {s:?}"),
+            MpvError::InvalidPath(path) => write!(f, "path is not valid Unicode: {path:?}"),
             MpvError::Thread(e) => write!(f, "cannot spawn the mpv event thread: {e}"),
         }
     }
@@ -146,7 +171,12 @@ impl Mpv {
             let code = unsafe {
                 (api.observe_property)(handle.as_ptr(), 0, property.as_ptr(), MPV_FORMAT_FLAG)
             };
-            check(&lib, "observe paused-for-cache", code)
+            check(&lib, "observe paused-for-cache", code)?;
+            // The only way to learn about write errors of a recording.
+            let level = c_string("error")?;
+            // SAFETY: valid, initialised handle and a NUL-terminated level.
+            let code = unsafe { (api.request_log_messages)(handle.as_ptr(), level.as_ptr()) };
+            check(&lib, "request log messages", code)
         })();
         if let Err(err) = setup {
             // SAFETY: valid handle, nothing else references it yet.
@@ -214,6 +244,64 @@ impl Mpv {
         self.command(&["stop"])
     }
 
+    /// Saves the current picture, in the resolution of the video, to `path`.
+    /// Encoding takes a while, so this returns at once and
+    /// [`PlayerEvent::CommandDone`] with `id` reports the result.
+    pub fn screenshot(&self, id: u64, path: &Path) -> Result<(), MpvError> {
+        self.command_async(id, &["screenshot-to-file", path_str(path)?, "video"])
+    }
+
+    /// Copies the stream into `path`, without encoding it again; the extension
+    /// selects the container. [`PlayerEvent::CommandDone`] with `id` follows
+    /// when the file is complete, after [`stop_recording`](Self::stop_recording)
+    /// or the end of playback, or when it cannot be written.
+    ///
+    /// The file starts up to [`RECORDING_LEAD`] seconds and one group of
+    /// pictures in the past, as far as the back buffer reaches.
+    pub fn start_recording(&self, id: u64, path: &Path) -> Result<(), MpvError> {
+        let position = self
+            .property("time-pos")
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let start = format!("{:.3}", (position - RECORDING_LEAD).max(0.0));
+        self.command_async(id, &["dump-cache", &start, "no", path_str(path)?])
+    }
+
+    /// Asynchronous as well: a synchronous command would overtake a start that
+    /// is still queued, and that recording would never end.
+    pub fn stop_recording(&self) -> Result<(), MpvError> {
+        self.command_async(UNREPORTED, &["dump-cache", "no", "no", ""])
+    }
+
+    /// The current value of a property, `None` while it is unavailable.
+    fn property(&self, name: &str) -> Option<String> {
+        let name = c_string(name).ok()?;
+        let api = self.lib.api();
+        // SAFETY: valid, initialised handle and a NUL-terminated name.
+        let value = unsafe { (api.get_property_string)(self.handle.as_ptr(), name.as_ptr()) };
+        if value.is_null() {
+            return None;
+        }
+        // SAFETY: a non-null result is a NUL-terminated string that we own.
+        let text = unsafe { CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: allocated by libmpv, freed exactly once and not used after.
+        unsafe { (api.free)(value.cast()) };
+        Some(text)
+    }
+
+    /// Queues a command; [`PlayerEvent::CommandDone`] with `id` reports its result.
+    fn command_async(&self, id: u64, args: &[&str]) -> Result<(), MpvError> {
+        with_argv(args, |argv| {
+            // SAFETY: valid handle; `argv` is a NULL-terminated array of
+            // NUL-terminated strings, which mpv copies before returning.
+            let code =
+                unsafe { (self.lib.api().command_async)(self.handle.as_ptr(), id, argv.as_ptr()) };
+            check(&self.lib, &format!("command {}", args[0]), code)
+        })
+    }
+
     /// Next queued event, if any.
     pub fn poll(&self) -> Option<PlayerEvent> {
         self.events.try_recv().ok()
@@ -235,13 +323,12 @@ impl Mpv {
     }
 
     fn command(&self, args: &[&str]) -> Result<(), MpvError> {
-        let owned: Vec<CString> = args.iter().map(|a| c_string(a)).collect::<Result<_, _>>()?;
-        let mut argv: Vec<*const c_char> = owned.iter().map(|a| a.as_ptr()).collect();
-        argv.push(std::ptr::null());
-        // SAFETY: valid handle; `argv` is a NULL-terminated array of pointers
-        // into `owned`, which outlives the call.
-        let code = unsafe { (self.lib.api().command)(self.handle.as_ptr(), argv.as_ptr()) };
-        check(&self.lib, &format!("command {}", args[0]), code)
+        with_argv(args, |argv| {
+            // SAFETY: valid handle; `argv` is a NULL-terminated array of
+            // NUL-terminated strings that outlive the call.
+            let code = unsafe { (self.lib.api().command)(self.handle.as_ptr(), argv.as_ptr()) };
+            check(&self.lib, &format!("command {}", args[0]), code)
+        })
     }
 }
 
@@ -275,6 +362,7 @@ fn event_loop(
     on_event: &dyn Fn(),
 ) {
     let api = lib.api();
+    let mut recorder_error: Option<Instant> = None;
     while !stop.load(Ordering::Acquire) {
         // SAFETY: valid handle until `Mpv::drop` joins this thread; only this
         // thread calls `wait_event`, and the returned event stays valid until
@@ -284,6 +372,20 @@ fn event_loop(
             MPV_EVENT_NONE => continue,
             MPV_EVENT_SHUTDOWN => Some(PlayerEvent::Shutdown),
             MPV_EVENT_FILE_LOADED => Some(PlayerEvent::FileLoaded),
+            MPV_EVENT_PLAYBACK_RESTART => Some(PlayerEvent::PlaybackRestart),
+            MPV_EVENT_LOG_MESSAGE => {
+                let quiet = recorder_error.is_some_and(|at| at.elapsed() < RECORDER_ERROR_INTERVAL);
+                let event = (!quiet).then(|| recorder_error_event(event)).flatten();
+                if event.is_some() {
+                    recorder_error = Some(Instant::now());
+                }
+                event
+            }
+            MPV_EVENT_COMMAND_REPLY if event.reply_userdata == UNREPORTED => None,
+            MPV_EVENT_COMMAND_REPLY => Some(PlayerEvent::CommandDone {
+                id: event.reply_userdata,
+                error: (event.error < 0).then(|| error_message(lib, event.error)),
+            }),
             MPV_EVENT_END_FILE => end_file_event(lib, event),
             MPV_EVENT_PROPERTY_CHANGE => buffering_event(event),
             _ => None,
@@ -318,6 +420,23 @@ fn end_file_event(lib: &Libmpv, event: &MpvEvent) -> Option<PlayerEvent> {
     }
 }
 
+/// Errors of mpv's `recorder` module; everything else is not of interest.
+fn recorder_error_event(event: &MpvEvent) -> Option<PlayerEvent> {
+    if event.data.is_null() {
+        return None;
+    }
+    // SAFETY: for MPV_EVENT_LOG_MESSAGE `data` points to an
+    // `mpv_event_log_message` owned by libmpv until the next wait_event.
+    let message = unsafe { &*(event.data as *const MpvEventLogMessage) };
+    // SAFETY: both fields are NUL-terminated strings owned by libmpv.
+    let (prefix, text) = unsafe { (CStr::from_ptr(message.prefix), CStr::from_ptr(message.text)) };
+    if prefix.to_bytes() != b"recorder" {
+        return None;
+    }
+    tracing::warn!(error = %text.to_string_lossy().trim_end(), "mpv recorder");
+    Some(PlayerEvent::RecorderError)
+}
+
 fn buffering_event(event: &MpvEvent) -> Option<PlayerEvent> {
     if event.data.is_null() {
         return None;
@@ -339,16 +458,21 @@ fn buffering_event(event: &MpvEvent) -> Option<PlayerEvent> {
 }
 
 /// Per-file options for `url`. A raw Annex B stream (`.h264`, `.hevc`: no
-/// container, no timestamps) needs its format named and untimed playback;
-/// every other URL plays with the defaults. These are not set as properties
+/// container, no timestamps) needs its format named and untimed playback. It
+/// is stamped with the time of arrival, or a recording of it is unreadable.
+/// Every other URL plays with the defaults. These are not set as properties
 /// because `demuxer-lavf-format` cannot be reset: mpv up to at least 0.38
 /// takes an empty value for a format name and then fails every load.
 fn url_options(url: &str) -> Option<&'static str> {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let extension = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
     match extension.as_deref() {
-        Some("h264") => Some("untimed=yes,demuxer-lavf-format=h264"),
-        Some("hevc") => Some("untimed=yes,demuxer-lavf-format=hevc"),
+        Some("h264") => Some(
+            "untimed=yes,demuxer-lavf-o=use_wallclock_as_timestamps=1,demuxer-lavf-format=h264",
+        ),
+        Some("hevc") => Some(
+            "untimed=yes,demuxer-lavf-o=use_wallclock_as_timestamps=1,demuxer-lavf-format=hevc",
+        ),
         _ => None,
     }
 }
@@ -361,6 +485,22 @@ fn loadfile_args<'a>(api_minor: u32, url: &'a str, options: &'a str) -> Vec<&'a 
     } else {
         vec!["loadfile", url, "replace", options]
     }
+}
+
+/// Calls `call` with `args` as the NULL-terminated array libmpv expects.
+fn with_argv(
+    args: &[&str],
+    call: impl FnOnce(&[*const c_char]) -> Result<(), MpvError>,
+) -> Result<(), MpvError> {
+    let owned: Vec<CString> = args.iter().map(|a| c_string(a)).collect::<Result<_, _>>()?;
+    let mut argv: Vec<*const c_char> = owned.iter().map(|a| a.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    call(&argv)
+}
+
+fn path_str(path: &Path) -> Result<&str, MpvError> {
+    path.to_str()
+        .ok_or_else(|| MpvError::InvalidPath(path.to_owned()))
 }
 
 fn c_string(value: &str) -> Result<CString, MpvError> {

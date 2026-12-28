@@ -3,19 +3,21 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+use std::error::Error;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{CentralPanel, Frame, Margin, Panel, ViewportCommand};
 
 use crate::backend::Backend;
 use crate::buffering::Debounce;
+use crate::capture;
 use crate::player::mpv::PlayerEvent as MpvEvent;
 use crate::player::video::VideoPlayer;
 use crate::screenshot;
 use crate::state::{
-    AppState, Effect, Event, Generation, Input, Intent, PlayerEvent, Response, Session, Stream,
-    reduce,
+    AppState, CaptureEvent, Effect, Event, Generation, Input, Intent, PlayerEvent, Response,
+    Session, Stream, reduce,
 };
 use crate::ui::login::{self, LoginForm};
 use crate::ui::overlay::Overlay;
@@ -39,6 +41,44 @@ struct ScreenshotJob {
 /// Frames of live video required before a screenshot when a player is attached.
 const SCREENSHOT_PLAYING_FRAMES: u32 = 45;
 
+/// How long a recording may stop growing after a write error before it counts
+/// as broken. A single refused packet does not end it.
+const RECORDER_GRACE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Capture {
+    Screenshot,
+    Recording,
+}
+
+/// A file the player is still writing; `id` names its command.
+struct PendingFile {
+    id: u64,
+    kind: Capture,
+    generation: Generation,
+    path: PathBuf,
+    /// Size and time of a write error the file has not outgrown yet.
+    write_error: Option<(u64, Instant)>,
+}
+
+impl PendingFile {
+    /// True when nothing was written since a write error.
+    fn stuck(&self) -> bool {
+        self.write_error
+            .is_some_and(|(size, _)| capture::size(&self.path) <= size)
+    }
+}
+
+/// Files being written by the player.
+#[derive(Default)]
+struct Captures {
+    dir: Option<PathBuf>,
+    next_id: u64,
+    pending: Vec<PendingFile>,
+    /// The recording that has not been ended yet.
+    recording: Option<u64>,
+}
+
 pub struct App {
     state: AppState,
     /// `None` only after `on_exit` dropped (and joined) the backend.
@@ -54,6 +94,7 @@ pub struct App {
     /// Plays instead of `mock://` URLs, so the mock backend shows real video.
     mock_source: Option<String>,
     player_generation: Option<Generation>,
+    captures: Captures,
     buffering: Debounce,
     video_rect: Option<egui::Rect>,
 }
@@ -72,6 +113,7 @@ impl App {
             player: None,
             mock_source: None,
             player_generation: None,
+            captures: Captures::default(),
             buffering: Debounce::default(),
             video_rect: None,
         };
@@ -83,6 +125,11 @@ impl App {
     pub fn set_player(&mut self, player: VideoPlayer, mock_source: Option<String>) {
         self.player = Some(player);
         self.mock_source = mock_source;
+    }
+
+    /// Without this call every screenshot and recording fails.
+    pub fn set_captures_dir(&mut self, dir: PathBuf) {
+        self.captures.dir = Some(dir);
     }
 
     /// Records that video cannot play (e.g. libmpv is missing): Start is
@@ -172,9 +219,141 @@ impl App {
                             player.stop();
                         }
                     }
+                    Effect::Screenshot { generation } => {
+                        if let Err(error) = self.start_capture(Capture::Screenshot, generation) {
+                            tracing::warn!(%error, "cannot take a screenshot");
+                            queue.push_back(Input::Capture {
+                                generation,
+                                event: CaptureEvent::ScreenshotFailed,
+                            });
+                        }
+                    }
+                    Effect::StartRecording { generation } => {
+                        if let Err(error) = self.start_capture(Capture::Recording, generation) {
+                            tracing::warn!(%error, "cannot start recording");
+                            queue.push_back(Input::Capture {
+                                generation,
+                                event: CaptureEvent::RecordingAborted,
+                            });
+                        }
+                    }
+                    Effect::StopRecording => {
+                        if self.captures.recording.take().is_some()
+                            && let Some(player) = &self.player
+                        {
+                            player.stop_recording();
+                        }
+                    }
                 }
             }
         }
+    }
+
+    fn start_capture(
+        &mut self,
+        kind: Capture,
+        generation: Generation,
+    ) -> Result<(), Box<dyn Error>> {
+        let player = self.player.as_ref().ok_or("no player")?;
+        let captures = &mut self.captures;
+        let dir = captures.dir.as_ref().ok_or("no captures directory")?;
+        let extension = match kind {
+            Capture::Screenshot => "png",
+            // Unlike MP4 it stays readable when the app dies while recording.
+            Capture::Recording => "mkv",
+        };
+        let path = capture::reserve(dir, &self.live_name, &capture::timestamp(), extension)?;
+        let id = captures.next_id;
+        captures.next_id += 1;
+        let started = match kind {
+            Capture::Screenshot => player.screenshot(id, &path),
+            Capture::Recording => player.start_recording(id, &path),
+        };
+        if let Err(error) = started {
+            capture::discard_empty(&path);
+            return Err(error.into());
+        }
+        if kind == Capture::Recording {
+            captures.recording = Some(id);
+        }
+        captures.pending.push(PendingFile {
+            id,
+            kind,
+            generation,
+            path,
+            write_error: None,
+        });
+        Ok(())
+    }
+
+    /// The player finished command `id`: tells the user about its file.
+    fn finish_capture(&mut self, id: u64, error: Option<String>, now: Instant) {
+        let captures = &mut self.captures;
+        let Some(index) = captures.pending.iter().position(|file| file.id == id) else {
+            return;
+        };
+        let file = captures.pending.swap_remove(index);
+        let shown = file.path.display().to_string();
+        let saved = error.is_none() && !file.stuck() && capture::has_media(&file.path);
+        if saved {
+            tracing::info!(path = %shown, "capture saved");
+        } else {
+            tracing::warn!(path = %shown, ?error, "capture failed");
+            capture::discard_empty(&file.path);
+        }
+        let event = match (file.kind, saved) {
+            (Capture::Screenshot, true) => CaptureEvent::ScreenshotSaved(shown),
+            (Capture::Screenshot, false) => CaptureEvent::ScreenshotFailed,
+            (Capture::Recording, true) => CaptureEvent::RecordingSaved(shown),
+            (Capture::Recording, false) if captures.recording == Some(id) => {
+                captures.recording = None;
+                CaptureEvent::RecordingAborted
+            }
+            (Capture::Recording, false) => CaptureEvent::RecordingFailed,
+        };
+        let generation = file.generation;
+        self.dispatch(Input::Capture { generation, event }, now);
+    }
+
+    /// Notes a write error of the recording in progress.
+    fn on_recorder_error(&mut self, now: Instant) {
+        let pending = &mut self.captures.pending;
+        if let Some(file) = pending.iter_mut().find(|f| f.kind == Capture::Recording) {
+            let size = capture::size(&file.path);
+            file.write_error.get_or_insert((size, now));
+        }
+    }
+
+    /// Ends a recording that stopped growing after a write error, such as a
+    /// full disk: mpv would go on without saving anything.
+    fn check_recording(&mut self, ctx: &egui::Context, now: Instant) {
+        let captures = &mut self.captures;
+        let Some(id) = captures.recording else {
+            return;
+        };
+        let Some(file) = captures.pending.iter_mut().find(|file| file.id == id) else {
+            return;
+        };
+        let Some((_, since)) = file.write_error else {
+            return;
+        };
+        let waited = now.saturating_duration_since(since);
+        if waited < RECORDER_GRACE {
+            ctx.request_repaint_after(RECORDER_GRACE - waited);
+            return;
+        }
+        if !file.stuck() {
+            file.write_error = None;
+            return;
+        }
+        tracing::warn!(path = %file.path.display(), "recording broke off");
+        let generation = file.generation;
+        captures.recording = None;
+        if let Some(player) = &self.player {
+            player.stop_recording();
+        }
+        let event = CaptureEvent::RecordingAborted;
+        self.dispatch(Input::Capture { generation, event }, now);
     }
 
     /// `App::logic`: drain the backend, detect focus loss, tick the deadline.
@@ -191,6 +370,7 @@ impl App {
             self.dispatch(Input::Backend(response), now);
         }
         self.poll_player(now);
+        self.check_recording(ctx, now);
         if let Some(wait) = self.buffering.wait(now) {
             ctx.request_repaint_after(wait);
         }
@@ -209,6 +389,15 @@ impl App {
         while let Some(event) = self.player.as_ref().and_then(VideoPlayer::poll) {
             events.push(match event {
                 MpvEvent::FileLoaded => PlayerEvent::FileLoaded,
+                MpvEvent::PlaybackRestart => PlayerEvent::PictureShown,
+                MpvEvent::CommandDone { id, error } => {
+                    self.finish_capture(id, error, now);
+                    continue;
+                }
+                MpvEvent::RecorderError => {
+                    self.on_recorder_error(now);
+                    continue;
+                }
                 MpvEvent::Buffering(on) => match self.buffering.set(on, now) {
                     Some(on) => PlayerEvent::Buffering(on),
                     None => continue,
@@ -365,6 +554,10 @@ impl eframe::App for App {
         self.shutdown(Instant::now());
         if let (Some(mut player), Some(gl)) = (self.player.take(), gl) {
             player.free(gl);
+        }
+        // The core is gone, so files that are still empty stay empty.
+        for file in self.captures.pending.drain(..) {
+            capture::discard_empty(&file.path);
         }
     }
 }

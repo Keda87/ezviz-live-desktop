@@ -59,7 +59,7 @@ fn clip_reports_file_loaded_then_end_file() {
     let events = collect_until(&mpv, is_end_file);
     let without_buffering: Vec<_> = events
         .into_iter()
-        .filter(|e| !matches!(e, PlayerEvent::Buffering(_)))
+        .filter(|e| !matches!(e, PlayerEvent::Buffering(_) | PlayerEvent::PlaybackRestart))
         .collect();
     assert_eq!(
         without_buffering,
@@ -187,4 +187,145 @@ fn raw_h264_options_do_not_leak_into_the_next_load() {
     let events = collect_until(&mpv, is_end_file);
     assert!(events.contains(&PlayerEvent::FileLoaded), "{events:?}");
     assert!(mpv.set_property("no-such-property", "x").is_err());
+}
+
+/// Encodes a two second clip, or returns `None` when ffmpeg cannot.
+fn clip(path: &std::path::Path, args: &[&str]) -> Option<()> {
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=2:size=320x240:rate=25")
+        .args(["-c:v", "libx264", "-bf", "0", "-g", "25"])
+        .args(args)
+        .arg(path)
+        .status();
+    status.is_ok_and(|status| status.success()).then_some(())
+}
+
+#[test]
+fn recordings_of_every_served_format_can_be_played() {
+    let test = "recordings_of_every_served_format_can_be_played";
+    let Some(lib) = library(test) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // The extensions ezvizapi serves: MPEG-PS and, from RTP cameras, raw H.264.
+    for (source, args) in [
+        ("clip.ps", ["-f", "vob"]),
+        ("clip.ts", ["-f", "mpegts"]),
+        ("clip.h264", ["-f", "h264"]),
+    ] {
+        let source = dir.path().join(source);
+        if clip(&source, &args).is_none() {
+            eprintln!("SKIPPED {test}: ffmpeg with libx264 is not available");
+            return;
+        }
+        let recording = source.with_added_extension("mkv");
+        // A local file is cached like a network stream only on request.
+        let mpv = headless(&lib, &[("cache", "yes")]);
+        mpv.load_url(source.to_str().unwrap()).unwrap();
+        collect_until(&mpv, |e| *e == PlayerEvent::PlaybackRestart);
+        mpv.start_recording(7, &recording).unwrap();
+        mpv.stop_recording().unwrap();
+        let events = collect_until(&mpv, |e| matches!(e, PlayerEvent::CommandDone { .. }));
+        let done = PlayerEvent::CommandDone { id: 7, error: None };
+        assert_eq!(events.last(), Some(&done), "{source:?}");
+        drop(mpv);
+
+        // Unreadable recordings also load without an error: count the packets.
+        let probe = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-count_packets", "-of", "csv=p=0"])
+            .args(["-show_entries", "stream=nb_read_packets"])
+            .arg(&recording)
+            .output()
+            .expect("ffprobe comes with ffmpeg");
+        let packets = String::from_utf8_lossy(&probe.stdout);
+        let packets: u32 = packets.trim().parse().unwrap_or(0);
+        assert!(packets >= 20, "{source:?}: {packets} of 50 packets");
+        assert!(ezviz_live::capture::has_media(&recording), "{source:?}");
+    }
+}
+
+#[test]
+fn a_recording_that_cannot_be_written_reports_an_error() {
+    let test = "a_recording_that_cannot_be_written_reports_an_error";
+    let Some(lib) = library(test) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("clip.ps");
+    if clip(&source, &["-f", "vob"]).is_none() {
+        eprintln!("SKIPPED {test}: ffmpeg with libx264 is not available");
+        return;
+    }
+    let mpv = headless(&lib, &[("cache", "yes")]);
+    mpv.load_url(source.to_str().unwrap()).unwrap();
+    collect_until(&mpv, |e| *e == PlayerEvent::PlaybackRestart);
+    mpv.start_recording(1, &dir.path().join("missing").join("x.mkv"))
+        .unwrap();
+    let events = collect_until(&mpv, |e| matches!(e, PlayerEvent::CommandDone { .. }));
+    assert!(
+        matches!(
+            events.last(),
+            Some(PlayerEvent::CommandDone {
+                id: 1,
+                error: Some(_)
+            })
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_screenshot_is_a_png_in_video_resolution_and_failures_are_reported() {
+    let Some(lib) = library("a_screenshot_is_a_png_in_video_resolution") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mpv = headless(&lib, &[]);
+    let done = |id: u64| {
+        let events = collect_until(&mpv, |e| matches!(e, PlayerEvent::CommandDone { .. }));
+        match events.last() {
+            Some(PlayerEvent::CommandDone { id: got, error }) if *got == id => error.clone(),
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    mpv.screenshot(1, &dir.path().join("early.png")).unwrap();
+    assert!(done(1).is_some(), "nothing is playing yet");
+
+    mpv.load(LONG_CLIP).unwrap();
+    collect_until(&mpv, |e| *e == PlayerEvent::PlaybackRestart);
+    let path = dir.path().join("shot.png");
+    mpv.screenshot(2, &path).unwrap();
+    assert_eq!(done(2), None);
+    let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+    let reader = png::Decoder::new(file).read_info().unwrap();
+    assert_eq!((reader.info().width, reader.info().height), (160, 120));
+
+    mpv.screenshot(3, &dir.path().join("missing").join("x.png"))
+        .unwrap();
+    assert!(done(3).is_some());
+}
+
+/// `/dev/full` refuses every write like a full disk. mpv still reports success.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_is_reported_as_a_recorder_error() {
+    let test = "a_full_disk_is_reported_as_a_recorder_error";
+    let Some(lib) = library(test) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("clip.ps");
+    if clip(&source, &["-f", "vob"]).is_none() {
+        eprintln!("SKIPPED {test}: ffmpeg with libx264 is not available");
+        return;
+    }
+    let full = dir.path().join("full.mkv");
+    std::os::unix::fs::symlink("/dev/full", &full).unwrap();
+    let mpv = headless(&lib, &[("cache", "yes")]);
+    mpv.load_url(source.to_str().unwrap()).unwrap();
+    collect_until(&mpv, |e| *e == PlayerEvent::PlaybackRestart);
+    mpv.start_recording(1, &full).unwrap();
+    mpv.stop_recording().unwrap();
+    collect_until(&mpv, |e| *e == PlayerEvent::RecorderError);
 }
