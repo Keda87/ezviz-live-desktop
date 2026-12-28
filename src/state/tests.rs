@@ -491,6 +491,8 @@ fn stream_ready_loads_the_url_and_file_loaded_starts_playing() {
     rig.player(generation, PlayerEvent::FileLoaded);
     assert_eq!(rig.state.stream, Stream::Playing);
     assert_eq!(rig.state.status, text::PLAYING);
+    assert_eq!(rig.state.next_deadline(), Some(rig.now + STALL_LIMIT));
+    rig.player(generation, PlayerEvent::PictureShown);
     assert_eq!(rig.state.next_deadline(), None);
 }
 
@@ -506,6 +508,87 @@ fn buffering_toggles_between_playing_and_buffering() {
     rig.player(generation, PlayerEvent::Buffering(false));
     assert_eq!(rig.state.stream, Stream::Playing);
     assert_eq!(rig.state.status, text::PLAYING);
+}
+
+#[test]
+fn a_frozen_live_stream_starts_again_with_the_same_camera() {
+    let mut rig = Rig::ready();
+    let frozen = rig.watch();
+    rig.intent(Intent::SelectChannel(1));
+    rig.player(frozen, PlayerEvent::Buffering(true));
+    rig.advance(STALL_LIMIT - Duration::from_millis(1));
+    assert!(rig.tick().is_empty());
+    rig.advance(Duration::from_millis(1));
+    let fx = rig.tick();
+    assert_eq!(fx[0], Effect::PlayerStop);
+    assert_eq!(
+        commands(&fx),
+        vec![
+            &Command::StopStream,
+            &Command::StartStream {
+                serial: "AA1111111".into(),
+                channel: 1,
+                decrypt: true
+            }
+        ]
+    );
+    assert!(matches!(rig.state.stream, Stream::Starting { .. }));
+    assert_ne!(rig.state.stream_generation(), Some(frozen));
+    assert!(rig.tick().is_empty(), "only once");
+}
+
+#[test]
+fn a_live_stream_that_never_shows_a_picture_starts_again() {
+    let mut rig = Rig::ready();
+    let generation = rig.start_stream();
+    rig.respond(generation, Event::StreamReady { url: "u".into() });
+    rig.player(generation, PlayerEvent::FileLoaded);
+    rig.advance(STALL_LIMIT);
+    let fx = rig.tick();
+    assert!(commands(&fx).into_iter().any(is_start));
+}
+
+#[test]
+fn a_stream_that_recovers_or_was_stopped_is_left_alone() {
+    let mut rig = Rig::ready();
+    let generation = rig.watch();
+    for _ in 0..3 {
+        rig.player(generation, PlayerEvent::Buffering(true));
+        rig.advance(STALL_LIMIT / 2);
+        assert!(rig.tick().is_empty());
+        rig.player(generation, PlayerEvent::Buffering(false));
+    }
+    rig.advance(STALL_LIMIT * 2);
+    assert!(rig.tick().is_empty());
+
+    rig.player(generation, PlayerEvent::Buffering(true));
+    rig.intent(Intent::ToggleStream);
+    rig.advance(STALL_LIMIT * 2);
+    assert!(rig.tick().is_empty());
+    assert_eq!(rig.state.stream, Stream::Idle);
+}
+
+#[test]
+fn starting_a_frozen_stream_again_stops_the_camera_motion_and_the_recording() {
+    let mut rig = Rig::ready();
+    let generation = rig.watch();
+    rig.intent(Intent::ToggleRecording);
+    rig.intent(Intent::PtzDrive {
+        direction: PtzDirection::Left,
+        speed: 4,
+    });
+    rig.player(generation, PlayerEvent::Buffering(true));
+    rig.advance(STALL_LIMIT);
+    let fx = rig.tick();
+    assert!(!rig.state.ptz_held());
+    assert!(commands(&fx).iter().any(|c| matches!(
+        c,
+        Command::Ptz {
+            action: PtzAction::Stop,
+            ..
+        }
+    )));
+    assert!(fx.contains(&Effect::StopRecording));
 }
 
 #[test]
@@ -556,8 +639,7 @@ fn deadline_expiry_fails_the_start_exactly_at_25_seconds() {
 #[test]
 fn deadline_does_not_apply_once_playing() {
     let mut rig = Rig::ready();
-    let generation = rig.start_stream();
-    rig.player(generation, PlayerEvent::FileLoaded);
+    rig.watch();
     rig.advance(Duration::from_secs(3600));
     assert!(rig.tick().is_empty());
     assert_eq!(rig.state.stream, Stream::Playing);
@@ -1369,6 +1451,19 @@ fn an_incomplete_recording_plays_and_a_failed_retry_keeps_it() {
     assert!(rig.state.toast.as_ref().is_some_and(|toast| toast.error));
     let fx = rig.intent(Intent::PlayClip("a".to_owned()));
     assert!(matches!(fx.last(), Some(Effect::PlayerLoad { .. })));
+}
+
+#[test]
+fn a_recording_is_never_started_again_by_itself() {
+    let mut rig = with_alarm();
+    download(&mut rig, clip_file(true));
+    rig.intent(Intent::PlayClip("a".to_owned()));
+    let generation = rig.state.stream_generation().unwrap();
+    rig.player(generation, PlayerEvent::FileLoaded);
+    rig.player(generation, PlayerEvent::Buffering(true));
+    rig.advance(STALL_LIMIT * 2);
+    assert!(rig.tick().is_empty());
+    assert_eq!(rig.state.stream_generation(), Some(generation));
 }
 
 #[test]

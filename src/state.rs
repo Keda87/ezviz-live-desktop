@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 
 /// How long a stream may stay in `Starting` before it is declared failed.
 pub const STARTUP_DEADLINE: Duration = Duration::from_secs(25);
+/// A live stream without a picture for this long is started again. The stream
+/// server needs up to 50 s to notice a dropped camera and reconnect (or to give
+/// up); acting sooner would turn an outage it survives into a failed start.
+pub const STALL_LIMIT: Duration = Duration::from_secs(60);
 /// How long a [`Toast`] stays on screen.
 pub const TOAST_TIME: Duration = Duration::from_secs(5);
 /// Length of the recording downloaded for an alarm.
@@ -512,6 +516,11 @@ pub struct AppState {
     pub clip_position: Option<ClipPosition>,
     /// The running stream has shown its first picture.
     picture: bool,
+    /// The request that opened the live stream. The selection may have moved on
+    /// since, and starting again must not switch cameras.
+    live_request: Option<Command>,
+    /// Since when the live stream has been waiting for a picture.
+    stalled: Option<Instant>,
     /// Why video cannot play (libmpv missing); disables Start.
     video_error: Option<String>,
     ptz_active: Option<ActivePtz>,
@@ -551,6 +560,8 @@ impl AppState {
             playing_clip: None,
             clip_position: None,
             picture: false,
+            live_request: None,
+            stalled: None,
             video_error: None,
             ptz_active: None,
             resume_ready: false,
@@ -619,12 +630,16 @@ impl AppState {
             Stream::Starting { deadline } => Some(deadline),
             _ => None,
         };
+        let stall = self.stalled.map(|since| since + STALL_LIMIT);
         let toast = self.toast.as_ref().map(|toast| toast.until);
         let second = self
             .recording
             .map(|r| r.since + Duration::from_secs(r.seconds + 1));
         let poll = self.watch.as_ref().map(AlarmWatch::next_poll);
-        [startup, toast, second, poll].into_iter().flatten().min()
+        [startup, stall, toast, second, poll]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn issue(&mut self) -> Generation {
@@ -665,6 +680,8 @@ impl AppState {
         self.playing_clip = None;
         self.clip_position = None;
         self.picture = false;
+        self.live_request = None;
+        self.stalled = None;
         if self.recording.take().is_some() {
             fx.push(Effect::StopRecording);
         }
@@ -882,7 +899,12 @@ impl AppState {
             channel: channel.channel,
             decrypt: channel.encrypted,
         };
+        self.open_stream(command, now, fx);
+    }
+
+    fn open_stream(&mut self, command: Command, now: Instant, fx: &mut Vec<Effect>) {
         let generation = self.issue();
+        self.live_request = Some(command.clone());
         self.stream_gen = Some(generation);
         self.stream = Stream::Starting {
             deadline: now + STARTUP_DEADLINE,
@@ -991,12 +1013,21 @@ impl AppState {
         }
     }
 
-    fn on_player(&mut self, generation: Generation, event: PlayerEvent, fx: &mut Vec<Effect>) {
+    fn on_player(
+        &mut self,
+        generation: Generation,
+        event: PlayerEvent,
+        now: Instant,
+        fx: &mut Vec<Effect>,
+    ) {
         if self.stream_gen != Some(generation) {
             return;
         }
         if event == PlayerEvent::PictureShown {
             self.picture = true;
+            if self.stream == Stream::Playing {
+                self.stalled = None;
+            }
             return;
         }
         if let (PlayerEvent::EndFile { error: Some(_) }, Some(id)) = (&event, &self.playing_clip) {
@@ -1005,17 +1036,24 @@ impl AppState {
             self.end_stream(Some(text::CLIP_UNPLAYABLE), fx);
             return;
         }
+        // A recording has nothing to reconnect to.
+        let live = self.playing_clip.is_none();
         match (event, self.stream) {
             (PlayerEvent::FileLoaded, Stream::Starting { .. }) => {
                 self.stream = Stream::Playing;
+                self.stalled = live.then_some(now);
                 self.set_status(text::PLAYING);
             }
             (PlayerEvent::Buffering(true), Stream::Playing) => {
                 self.stream = Stream::Buffering;
+                if live {
+                    self.stalled.get_or_insert(now);
+                }
                 self.set_status(text::BUFFERING);
             }
             (PlayerEvent::Buffering(false), Stream::Buffering) => {
                 self.stream = Stream::Playing;
+                self.stalled = None;
                 self.set_status(text::PLAYING);
             }
             (PlayerEvent::EndFile { error: Some(_) }, Stream::Starting { .. })
@@ -1058,6 +1096,12 @@ impl AppState {
         {
             self.end_stream(Some(text::STREAM_TIMEOUT), fx);
         }
+        if self.stalled.is_some_and(|since| now >= since + STALL_LIMIT)
+            && let Some(command) = self.live_request.take()
+        {
+            self.end_stream(None, fx);
+            self.open_stream(command, now, fx);
+        }
         if self.toast.as_ref().is_some_and(|toast| now >= toast.until) {
             self.toast = None;
         }
@@ -1073,7 +1117,9 @@ pub fn reduce(state: &mut AppState, input: Input, now: Instant) -> Vec<Effect> {
     match input {
         Input::Intent(intent) => state.on_intent(intent, now, &mut fx),
         Input::Backend(response) => state.on_response(response, now, &mut fx),
-        Input::Player { generation, event } => state.on_player(generation, event, &mut fx),
+        Input::Player { generation, event } => {
+            state.on_player(generation, event, now, &mut fx);
+        }
         Input::Capture { generation, event } => state.on_capture(generation, event, now),
         Input::ClipPosition(position) => {
             if state.playing_clip.is_some() {

@@ -165,3 +165,36 @@ fn focus_loss_while_a_ptz_button_is_held_sends_stop() {
     ));
     assert_eq!(sent.len(), before + 1);
 }
+
+#[test]
+fn a_frozen_stream_starts_again_under_the_name_of_its_own_camera() {
+    let (mut app, handles, ctx) = loaded_app();
+    let other = Channel {
+        serial: "BB2222222".into(),
+        label: "Teras  (BB2222222 ch1)".into(),
+        ..camera()
+    };
+    app.state.channels.push(other);
+    let start = Instant::now();
+    app.dispatch(Input::Intent(Intent::ToggleStream), start);
+    let generation = handles.sent.borrow().last().unwrap().generation;
+    handles.inbox.borrow_mut().push(Response {
+        generation,
+        event: Event::StreamReady {
+            url: "mock://AA1111111_1".into(),
+        },
+    });
+    // The player stub loads the file but never shows a picture.
+    app.logic(&ctx, start);
+    app.dispatch(Input::Intent(Intent::SelectChannel(1)), start);
+    app.logic(&ctx, start + crate::state::STALL_LIMIT);
+    let sent = handles.sent.borrow();
+    let restarted = sent.iter().rev().find_map(|r| match &r.command {
+        Command::StartStream { serial, .. } => Some((r.generation, serial.as_str())),
+        _ => None,
+    });
+    let (restarted, serial) = restarted.unwrap();
+    assert_ne!(restarted, generation);
+    assert_eq!(serial, "AA1111111");
+    assert_eq!(app.live_name, "Garasi");
+}

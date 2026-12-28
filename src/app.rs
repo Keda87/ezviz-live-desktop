@@ -191,18 +191,24 @@ impl App {
         let mut queue = VecDeque::from([input]);
         while let Some(input) = queue.pop_front() {
             let stream = self.state.stream_generation();
+            let was_running = self.state.stream_running();
             let was_held = self.state.ptz_held();
             let released = matches!(input, Input::Intent(Intent::PtzRelease));
             let focus_lost = matches!(input, Input::Intent(Intent::FocusLost));
+            let tick = matches!(input, Input::Tick);
             let effects = reduce(&mut self.state, input, now);
             // A STOP the joystick did not ask for must not be undone by it.
             if focus_lost || (was_held && !released && !self.state.ptz_held()) {
                 self.overlay.pad.cancel();
             }
-            if self.state.stream_running()
-                && self.state.stream_generation() != stream
-                && let Some(channel) = self.state.selected_channel()
-            {
+            let started = self.state.stream_running() && self.state.stream_generation() != stream;
+            if tick && was_running && !self.state.stream_running() {
+                tracing::warn!("the stream did not start in time");
+            }
+            if started && tick {
+                // The same camera again, whatever is selected by now.
+                tracing::warn!("no picture for too long; starting the stream again");
+            } else if started && let Some(channel) = self.state.selected_channel() {
                 channel.label_parts().0.clone_into(&mut self.live_name);
             }
             for effect in effects {
@@ -441,7 +447,7 @@ impl App {
                     continue;
                 }
                 MpvEvent::Buffering(on) => match self.buffering.set(on, now) {
-                    Some(on) => PlayerEvent::Buffering(on),
+                    Some(on) => stall_event(on),
                     None => continue,
                 },
                 MpvEvent::EndFile { error } => {
@@ -454,7 +460,7 @@ impl App {
                 MpvEvent::Shutdown => continue,
             });
         }
-        events.extend(self.buffering.tick(now).map(PlayerEvent::Buffering));
+        events.extend(self.buffering.tick(now).map(stall_event));
         for event in events {
             self.dispatch(Input::Player { generation, event }, now);
         }
@@ -592,6 +598,16 @@ impl App {
         self.dispatch(Input::Intent(Intent::Close), now);
         self.backend = None;
     }
+}
+
+/// Without these lines nothing in the log shows that the picture froze.
+fn stall_event(stalled: bool) -> PlayerEvent {
+    if stalled {
+        tracing::warn!("video stalled");
+    } else {
+        tracing::info!("video resumed");
+    }
+    PlayerEvent::Buffering(stalled)
 }
 
 /// Failures go to the log; the status line only carries the fixed texts.
