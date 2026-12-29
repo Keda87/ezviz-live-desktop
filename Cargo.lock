@@ -940,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "ezviz-live"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "aes",
  "chrono",
