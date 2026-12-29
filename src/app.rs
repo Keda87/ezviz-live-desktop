@@ -624,8 +624,18 @@ fn log_failure(response: &Response) {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         App::logic(self, ctx, Instant::now());
+        // A minimized window gets no `ui`, but mpv still has to hand over its
+        // pictures: left waiting it falls behind a raw live stream until the
+        // stream server gives up on it. One pixel is enough, nobody looks.
+        // eframe keeps the GL context current here with a single window.
+        if !ctx.input(|i| i.viewport().visible()).unwrap_or(true)
+            && !matches!(self.state.stream, Stream::Idle)
+            && let Some(player) = self.player.as_mut()
+        {
+            player.texture(frame, 1, 1);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
